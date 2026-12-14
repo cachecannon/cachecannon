@@ -1,0 +1,74 @@
+name: Release signing
+
+# Runs scripts/sign-rpms.sh, the release's rpm signing step, against a
+# throwaway passphrase-protected key on the image release.yml uses
+# (ubuntu-latest) and on ubuntu-24.04. release.yml runs only on a tag push
+# and uses the workflow as of the tag, so a signing failure found there
+# cannot be fixed for that tag. The test package is built by rpmbuild, not
+# cargo-generate-rpm as in the release.
+
+on:
+  pull_request:
+    branches: [main, '*.*.x']
+    paths:
+      - scripts/sign-rpms.sh
+      - .github/workflows/release.yml
+      - .github/workflows/release-signing.yml
+  push:
+    branches: [main, '*.*.x']
+    paths:
+      - scripts/sign-rpms.sh
+      - .github/workflows/release.yml
+      - .github/workflows/release-signing.yml
+  schedule:
+    # Weekly, to catch a change to ubuntu-latest before a release does.
+    - cron: '17 6 * * 1'
+
+jobs:
+  sign-rpm:
+    name: Sign rpm (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install rpm
+        run: |
+          # Drop the unused Chrome apt source; see the note in integration.yml.
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
+                     /etc/apt/sources.list.d/google-chrome.sources
+          sudo apt-get update
+          sudo apt-get install -y rpm
+      - name: Build an unsigned test rpm
+        run: |
+          top=$(mktemp -d)
+          mkdir -p "$top/SPECS"
+          cat > "$top/SPECS/signtest.spec" <<'EOF'
+          Name: signtest
+          Version: 1
+          Release: 1
+          Summary: rpm signing test package
+          License: MIT
+          BuildArch: noarch
+          %description
+          Empty package used to test rpm header signing.
+          %files
+          EOF
+          rpmbuild --define "_topdir $top" -bb "$top/SPECS/signtest.spec"
+          mkdir -p rpms
+          cp "$top"/RPMS/noarch/*.rpm rpms/
+      - name: Generate a passphrase-protected key
+        run: |
+          pass=$(openssl rand -hex 16)
+          echo "::add-mask::$pass"
+          echo "GPG_PASSPHRASE=$pass" >> "$GITHUB_ENV"
+          gpg --batch --pinentry-mode loopback --passphrase "$pass" \
+            --quick-gen-key "signing test <signtest@invalid>" rsa3072 sign never
+          GPG_KEY_ID=$(gpg --list-secret-keys --keyid-format LONG | grep sec | head -1 | awk '{print $2}' | cut -d'/' -f2)
+          echo "GPG_KEY_ID=$GPG_KEY_ID" >> "$GITHUB_ENV"
+          # Forget the cached passphrase so signing must supply it.
+          gpgconf --kill gpg-agent
+      - name: Sign and verify
+        run: scripts/sign-rpms.sh
