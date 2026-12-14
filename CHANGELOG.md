@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The release workflow failed to sign .rpm packages on GitHub's Ubuntu 26.04 runners (RPM 6), so
+  v0.1.0 was tagged but its .deb and .rpm packages and its GitHub release were never published.
+  Use this release in place of v0.1.0.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added
