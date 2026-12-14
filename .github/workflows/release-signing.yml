@@ -4,7 +4,7 @@ name: Release signing
 # throwaway passphrase-protected key on the image release.yml uses
 # (ubuntu-latest) and on ubuntu-24.04. release.yml runs only on a tag push
 # and uses the workflow as of the tag, so a signing failure found there
-# cannot be fixed for that tag. The test package is built by rpmbuild, not
+# cannot be fixed for that tag. The test packages are built by rpmbuild, not
 # cargo-generate-rpm as in the release.
 
 on:
@@ -48,7 +48,7 @@ jobs:
           cat > "$top/SPECS/signtest.spec" <<'EOF'
           Name: signtest
           Version: 1
-          Release: 1
+          Release: 1%{?release_suffix}
           Summary: rpm signing test package
           License: MIT
           BuildArch: noarch
@@ -56,9 +56,16 @@ jobs:
           Empty package used to test rpm header signing.
           %files
           EOF
-          rpmbuild --define "_topdir $top" -bb "$top/SPECS/signtest.spec"
           mkdir -p rpms
+          # The release signs v4 packages (cargo-generate-rpm). RPM 6 writes
+          # v6 by default and signs v4 and v6 through different code, so on
+          # RPM 6 sign one of each. RPM 4.18 ignores _rpmformat.
+          for fmt in 4 6; do
+            rpmbuild --define "_topdir $top" --define "_rpmformat $fmt" \
+              --define "release_suffix .v$fmt" -bb "$top/SPECS/signtest.spec"
+          done
           cp "$top"/RPMS/noarch/*.rpm rpms/
+          ls -la rpms/
       - name: Generate a passphrase-protected key
         run: |
           pass=$(openssl rand -hex 16)

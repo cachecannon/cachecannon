@@ -36,7 +36,7 @@ printf '%s' "$GPG_PASSPHRASE" > "$PASSFILE"
 
 for rpm in rpms/*.rpm; do
     echo "Signing header: $rpm"
-    # SHA-256 for the signature digest, which the Sequoia verifier requires.
+    # Pin the signature digest to SHA-256 rather than the key's preference.
     rpmsign \
         --define "_gpg_name ${GPG_KEY_ID}" \
         --define "_gpg_digest_algo sha256" \
@@ -52,8 +52,13 @@ gpg --armor --export "$GPG_KEY_ID" > "$KEYFILE"
 sudo rpm --import "$KEYFILE"
 rm -f "$KEYFILE"
 for rpm in rpms/*.rpm; do
-    out=$(sudo rpm --checksig -v "$rpm")
+    rc=0
+    out=$(sudo rpm --checksig -v "$rpm") || rc=$?
     echo "$out"
+    if [ "$rc" -ne 0 ]; then
+        echo "rpm --checksig failed on $rpm" >&2
+        exit "$rc"
+    fi
     # On RPM 4 (%_pkgverify_level digest) --checksig exits 0 for an unsigned
     # package, so require a header signature line that ends in OK.
     if ! grep -qE '(V4 |OpenPGP).*[Ss]ignature.*: OK$' <<<"$out"; then
