@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `[workload.kv_replay]` runs with `protocol = "dma"` (a `--features dma` build) against the Valkey
+  large-object module (`[dma] module = "largeobj"`, default) or vdma (`module = "vdma"`). Config
+  load requires `client = "vllm"` with `load_connections` and/or `store_connections` and refuses
+  `client = "lmcache"` (the default), because the DMA client runs one transfer per connection
+  (`pipeline_depth = 1`) and `lmcache` would run a request's GETs serially and overstate load
+  times. Lookup connections send the `EXISTS` pipeline on the DMA connection's RESP control channel
+  and skip registering a receive buffer; load- and store-priority connections run one
+  `BLOB.RDMA_GET`/`BLOB.RDMA_SET` (or `DMA.GET`/`DMA.SET`) at a time. `[dma] buffer_capacity`
+  defaults to the largest object and is checked against it when the run starts; a smaller one fails
+  the run. Outcomes, `requests_out` rows and `kv_*` metrics match the RESP path;
+  `bytes_rx`/`bytes_tx` count object bytes moved over the fabric. Not yet run against the module:
+  tested over libfabric's `tcp` provider against an in-process server that answers the module's
+  control commands without moving bytes.
 - `[workload.kv_replay]` works with `[resp] module = "largeobj"`. Config load refused it with
   "does not support [workload.kv_replay]". GETs and SETs are sent as `BLOB.TCP_GET` and
   `BLOB.TCP_SET` under both `client` settings, and lookups send `EXISTS`. It has been tested

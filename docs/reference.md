@@ -429,8 +429,46 @@ of `GET` and `SET` on every connection (including `store_connections` and
 has finished. Trace requests that finish
 during `general.warmup` are not recorded.
 
-Rejected at config load: protocols other than `resp` and `resp3`; more than one
-endpoint; `cluster = true`; `connection.pipeline_depth = 0`; `tp` other than
+With `protocol = "dma"` (a build with `--features dma`) config load requires
+`client = "vllm"` with `load_connections` and/or `store_connections` and
+refuses `client = "lmcache"` (the default): the DMA client waits for each
+transfer's reply and has one registered receive buffer per connection
+(`connection.pipeline_depth = 1` is required), so `client = "lmcache"` would
+run a request's GETs serially on one connection and overstate load times.
+Lookup connections send the same `EXISTS` pipeline on the DMA connection's RESP
+control channel (the module's keys answer `EXISTS` like any other key) and skip
+registering a receive buffer. Each load- or store-priority connection runs one
+transfer at a time: each GET is the module's RDMA read (`BLOB.RDMA_GET`, or
+`DMA.GET` with `[dma] module = "vdma"`) into the connection's registered
+buffer, and each SET its RDMA write (`BLOB.RDMA_SET` or `DMA.SET`) from a
+window of the registered value pool the size of the object. The registered
+receive buffer is `[dma] buffer_capacity`, which defaults to the largest object
+and is checked against it when the run starts rather than against
+`workload.values.length`; receive-buffer registered memory is that times
+`load_connections + store_connections` (plus the read-only value pool
+registered once per worker), against `RLIMIT_MEMLOCK`. Because payloads travel
+over libfabric rather than TCP, the TCP send pool is sized for the `EXISTS`
+lookup bursts and control commands without object payload bytes. The
+`requests_out` columns, the `kv_replay` results and the `kv_*` metrics are the
+same as over RESP. Per GET and SET, `bytes_rx` and `bytes_tx` count the object
+bytes moved over the fabric, as the `protocol = "dma"` workload does (lookups
+still count their RESP `EXISTS` framing); over RESP they count the bytes on the
+socket, framing included. A GET answered with nil (no transfer) after its
+`EXISTS` answered 1 counts in `kv_get_nil`. A transfer the server answers with
+an error ends the cached prefix at its chunk and counts in `request_errors`;
+any other failed transfer (the control channel, the fabric, or a receipt that
+fails its checks, such as `[dma] checksum = true` finding a mismatch) fails the
+request, counts it in `kv_requests_failed`, and drops the connection. Failed
+TCP connects, DMA handshakes and receive-buffer registrations count as connect
+failures for failing stranded queued work, as over RESP. The DMA path has not
+been run against the module yet: it is tested only over libfabric's `tcp`
+provider against an in-process server that answers the module's control
+commands without moving bytes over the fabric.
+
+Rejected at config load: protocols other than `resp`, `resp3` and `dma`;
+`protocol = "dma"` with `client = "lmcache"` (the default; requires
+`client = "vllm"` with `load_connections` and/or `store_connections`); more than
+one endpoint; `cluster = true`; `connection.pipeline_depth = 0`; `tp` other than
 1; with `client = "lmcache"`, `store_connections` that would leave a worker
 with connections but no store connection or no other connection;
 `load_connections` without `client = "vllm"`; `client = "vllm"` with neither
@@ -440,8 +478,9 @@ connection; `store_queue` without `store_connections` or `client = "vllm"`,
 or at 0; `rate_limit`; `[workload.saturation_search]`; `prefill`;
 `backfill_on_miss`; `read_values`; and `[workload.append]`. Rejected
 when the run starts: an empty trace, a trace file kvtrace cannot open, a
-model with recurrent state (a hybrid linear-attention model), and a trace
-whose largest request's lookup needs more send-pool slots than ringline's
+model with recurrent state (a hybrid linear-attention model), under
+`protocol = "dma"` a `[dma] buffer_capacity` below the largest object, and a
+trace whose largest request's lookup needs more send-pool slots than ringline's
 per-worker maximum of 65,535. A read error
 (a corrupt batch, a row out of timestamp order) found while the reader fills
 its first 16,384 requests ends the run after precheck, before any trace

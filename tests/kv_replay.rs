@@ -1418,3 +1418,181 @@ fn kv_replay_largeobj_vllm_client() {
         }
     });
 }
+
+/// A large-object server's fabric address over libfabric's `tcp` provider,
+/// with the fabric that owns it, which must outlive the run.
+#[cfg(feature = "dma")]
+fn rdma_address() -> (cachecannon::dma::DmaFabric, String) {
+    use cachecannon::dma::{DmaFabric, FabricConfig, Provider, encode_hex};
+    let fabric = DmaFabric::open(&FabricConfig::new(Provider::Tcp)).unwrap();
+    let address = encode_hex(fabric.local_address());
+    (fabric, address)
+}
+
+/// KV replay over `protocol = "dma"` with `client = "vllm"`: lookup
+/// connections send `EXISTS` on the control channel (without registering a
+/// receive buffer), load- and store-priority connections send `BLOB.RDMA_GET`
+/// and `BLOB.RDMA_SET` one at a time, and the outcome matches the RESP path's
+/// for the same trace (cold cache, prefix hit with `kv_get_nil`, and
+/// full-prompt hit). The test server moves no bytes over the fabric
+/// (`Hooks::rdma_address`), so this covers the control channel, role split,
+/// and accounting, not the transfers.
+#[cfg(feature = "dma")]
+#[test]
+fn kv_replay_over_dma_vllm_matches_the_resp_outcome() {
+    common::kv::isolated("kv_replay_over_dma_vllm_matches_the_resp_outcome", || {
+        let ct = CHUNK_TOKENS;
+        let (_fabric, address) = rdma_address();
+        // The repeat's EXISTS of chunk 2 answers 1, then its GET finds nothing.
+        let server = Server::with_hooks(Hooks {
+            evict_after_exists: Some(key(2, 0)),
+            rdma_address: Some(address),
+            ..Default::default()
+        });
+        let rows = replay_with(
+            &server,
+            &[
+                request(1, 0, &[1, 2, 3], 3 * ct + 3),
+                request(2, 300, &[1, 2, 3], 3 * ct + 3),
+                request(3, 600, &[4, 5], 2 * ct),
+                request(4, 900, &[4, 5], 2 * ct),
+            ],
+            "speedup = 1\nclient = \"vllm\"\nload_connections = 1\nstore_connections = 1",
+            3,
+            "dma",
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        let row = |id: u64| rows.iter().find(|r| r.req_id == id).unwrap();
+        let r1 = row(1);
+        assert_eq!(
+            (r1.lookup_hit_chunks, r1.gets, r1.sets),
+            (0, 0, 3),
+            "{r1:?}"
+        );
+        let r2 = row(2);
+        assert_eq!((r2.lookup_hit_chunks, r2.hit_chunks), (3, 1), "{r2:?}");
+        assert_eq!((r2.gets, r2.get_nil, r2.sets), (3, 1, 0), "{r2:?}");
+        assert_eq!(r2.cached_tokens, u64::from(ct), "{r2:?}");
+        // A full-prompt hit leaves the last token to compute.
+        let r4 = row(4);
+        assert_eq!((r4.hit_chunks, r4.gets, r4.sets), (2, 2, 0), "{r4:?}");
+        assert_eq!(r4.cached_tokens, u64::from(2 * ct - 1), "{r4:?}");
+
+        assert_eq!(metrics::KV_REQUESTS.value(), 4);
+        assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+        assert_eq!(metrics::KV_GET_NIL.value(), 1);
+        assert_eq!(metrics::KV_FULL_HITS.value(), 1);
+        assert_eq!(metrics::KV_EXISTS_COUNT.value(), 3 + 3 + 2 + 2);
+        // Two hits and a nil from request 2, two hits from request 4.
+        assert_eq!(metrics::CACHE_HITS.value(), 4);
+        assert_eq!(metrics::CACHE_MISSES.value(), 1);
+
+        // Payload bytes moved over the fabric are counted in bytes_rx / bytes_tx
+        // alongside the EXISTS lookup framing.
+        let obj_bytes = 4 * u64::from(ct);
+        assert_eq!(metrics::BYTES_RX.value(), 4 * obj_bytes + 4 * 10);
+        assert!(metrics::BYTES_TX.value() > 5 * obj_bytes);
+
+        // Every GET and SET went out as the module's RDMA command, none ran on
+        // the lookup connection, and each SET named the object's size (4 B/tok).
+        assert!(server.ops("GET").is_empty() && server.ops("SET").is_empty());
+        assert_eq!(server.ops("BLOB.RDMA_GET").len(), 5);
+        let mut sets = server.ops("BLOB.RDMA_SET");
+        sets.sort();
+        let mut want_sets: Vec<Vec<u8>> = [1, 2, 3, 4, 5].map(|c| key(c, 0)).to_vec();
+        want_sets.sort();
+        assert_eq!(sets, want_sets);
+        assert_eq!(server.value_len(&key(4, 0)), Some(4 * ct as usize));
+
+        let log = server.log();
+        let lookup_conn = log.iter().find(|o| o.cmd == "EXISTS").unwrap().conn;
+        for op in log
+            .iter()
+            .filter(|o| matches!(o.cmd.as_str(), "BLOB.RDMA_GET" | "BLOB.RDMA_SET"))
+        {
+            assert_ne!(
+                op.conn, lookup_conn,
+                "DMA task ran on the lookup connection: {op:?}"
+            );
+        }
+    });
+}
+
+/// KV replay over `protocol = "dma"` with `client = "vllm"` when the one
+/// load-priority connection closes and its reconnect fails `BLOB.RDMA_HELLO`
+/// while the lookup connection stays open: queued loads and stores fail once
+/// a handshake fails, and the run ends well before `duration`.
+#[cfg(feature = "dma")]
+#[test]
+fn kv_replay_over_dma_tasks_fail_when_handshake_fails_on_reconnect() {
+    common::kv::isolated(
+        "kv_replay_over_dma_tasks_fail_when_handshake_fails_on_reconnect",
+        || {
+            let ct = CHUNK_TOKENS;
+            let (_fabric, address) = rdma_address();
+            let server = Server::with_hooks(Hooks {
+                close_after_sets: Some((1, Duration::from_millis(50))),
+                rdma_address: Some(address),
+                fail_rdma_hello_after_close: true,
+                ..Default::default()
+            });
+            let started = std::time::Instant::now();
+            // Request 2 hits chunk 1 and must load it; request 3 misses and
+            // must store.
+            let rows = replay_with(
+                &server,
+                &[
+                    request(1, 0, &[1], ct),
+                    request(2, 300, &[1], ct),
+                    request(3, 600, &[3], ct),
+                ],
+                "speedup = 1\nclient = \"vllm\"\nload_connections = 1",
+                2,
+                "dma",
+            );
+            let took = started.elapsed();
+            assert_eq!(
+                rows.iter().map(|r| r.req_id).collect::<Vec<_>>(),
+                [1],
+                "{rows:?}"
+            );
+            let exists = server.ops("EXISTS");
+            assert!(exists.contains(&key(3, 0)), "{exists:?}");
+            assert!(server.ops("BLOB.RDMA_GET").is_empty());
+            assert_eq!(server.ops("BLOB.RDMA_SET"), vec![key(1, 0)]);
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 2);
+            assert!(took < RUN_BOUND, "the run took {took:?}");
+        },
+    );
+}
+
+/// A `[dma] buffer_capacity` below the trace's largest object is rejected by
+/// the runner before workers start.
+#[cfg(feature = "dma")]
+#[test]
+fn kv_replay_over_dma_rejects_undersized_buffer_capacity() {
+    common::kv::isolated(
+        "kv_replay_over_dma_rejects_undersized_buffer_capacity",
+        || {
+            let ct = CHUNK_TOKENS;
+            let (_fabric, address) = rdma_address();
+            let server = Server::with_hooks(Hooks {
+                rdma_address: Some(address),
+                ..Default::default()
+            });
+            let trace = write_trace(&[request(1, 0, &[1], ct)]);
+            let (result, rows) = replay_file(
+                &server,
+                trace,
+                "client = \"vllm\"\nload_connections = 1\n\
+                 [dma]\nprovider = \"tcp\"\nbuffer_capacity = 1",
+                2,
+                "dma",
+            );
+            let err = result.unwrap_err();
+            assert!(err.contains("dma.buffer_capacity (1)"), "{err}");
+            assert!(rows.is_empty(), "{rows:?}");
+            assert!(server.log().is_empty(), "{:?}", server.log());
+        },
+    );
+}

@@ -1,6 +1,10 @@
 //! For `tests/kv_replay.rs`: an in-process RESP server that stores what it is
 //! sent, a trace writer, one closed-loop replay against the server, and
 //! [`isolated`], which runs a test in its own process.
+//!
+//! With [`Hooks::rdma_address`] set the server also answers the large-object
+//! module's `BLOB.RDMA_*` control commands, without moving any bytes over a
+//! fabric; see [`Hooks::rdma_address`].
 
 use cachecannon::{ColorMode, Config, OutputFormat, create_formatter, run_benchmark_full};
 use kvtrace::{ObjectKind, Request, RequestWriter};
@@ -79,6 +83,16 @@ pub struct Hooks {
     /// `SET` with `WRONGTYPE`, and reject wrong argument counts on
     /// `BLOB.TCP_*`.
     pub largeobj: bool,
+    /// Answer `BLOB.RDMA_HELLO` with this fabric address (hex), and
+    /// `BLOB.RDMA_GET` and `BLOB.RDMA_SET` as the large-object module does,
+    /// with no RMA: a SET stores zeros of the length it names and a GET
+    /// reports the stored length without writing the client's buffer. This
+    /// covers the replay's control channel and accounting under
+    /// `protocol = "dma"`, not the transfers.
+    pub rdma_address: Option<String>,
+    /// With `close_after_sets` and `rdma_address`: clear `rdma_address` when
+    /// the connection closes so subsequent `BLOB.RDMA_HELLO` handshakes fail.
+    pub fail_rdma_hello_after_close: bool,
 }
 
 #[derive(Default)]
@@ -253,11 +267,57 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
                         None => b"$-1\r\n".to_vec(),
                     }
                 }
-                ("SET", false) | ("BLOB.TCP_SET", true) => {
+                ("BLOB.RDMA_HELLO", _) => match st.hooks.rdma_address {
+                    Some(ref address) if args.len() == 2 => {
+                        format!("*1\r\n${}\r\n{address}\r\n", address.len()).into_bytes()
+                    }
+                    Some(_) => {
+                        b"-ERR wrong number of arguments for 'blob.rdma_hello' command\r\n".to_vec()
+                    }
+                    None => b"-ERR unknown command\r\n".to_vec(),
+                },
+                // `BLOB.RDMA_GET <key> <rkey> <address> <capacity>`: the byte
+                // count and a CRC-32c the client does not check without
+                // `dma.checksum`.
+                ("BLOB.RDMA_GET", _) if st.hooks.rdma_address.is_none() => {
+                    b"-ERR unknown command\r\n".to_vec()
+                }
+                ("BLOB.RDMA_GET", _) if args.len() != 5 => {
+                    b"-ERR wrong number of arguments for 'blob.rdma_get' command\r\n".to_vec()
+                }
+                ("BLOB.RDMA_GET", _) => {
+                    if st.hooks.delay_get.as_ref().is_some_and(|(k, _)| *k == key) {
+                        delay = st.hooks.delay_get.take().map(|(_, d)| d);
+                    }
+                    if st.hooks.close_on_get.as_ref() == Some(&key) {
+                        st.hooks.close_on_get = None;
+                        drop(st);
+                        let _ = writer.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                    match st.store.get(&key) {
+                        Some(v) => format!("*2\r\n:{}\r\n:0\r\n", v.len()).into_bytes(),
+                        None => b"$-1\r\n".to_vec(),
+                    }
+                }
+                // `BLOB.RDMA_SET <key> <length> <rkey> <address> <length>`.
+                ("BLOB.RDMA_SET", _) if st.hooks.rdma_address.is_none() => {
+                    b"-ERR unknown command\r\n".to_vec()
+                }
+                ("BLOB.RDMA_SET", _) if args.len() != 6 => {
+                    b"-ERR wrong number of arguments for 'blob.rdma_set' command\r\n".to_vec()
+                }
+                ("SET", false) | ("BLOB.TCP_SET", true) | ("BLOB.RDMA_SET", _) => {
                     if st.hooks.delay_set.as_ref().is_some_and(|(k, _)| *k == key) {
                         delay = st.hooks.delay_set.take().map(|(_, d)| d);
                     }
-                    st.store.insert(key, args[2].clone());
+                    let value = if cmd == "BLOB.RDMA_SET" {
+                        let len: usize = std::str::from_utf8(&args[2]).unwrap().parse().unwrap();
+                        vec![0u8; len]
+                    } else {
+                        args[2].clone()
+                    };
+                    st.store.insert(key, value);
                     st.sets += 1;
                     if st.hooks.close_after_sets.is_some_and(|(n, _)| n == st.sets) {
                         close = st.hooks.close_after_sets.take().map(|(_, d)| d);
@@ -314,6 +374,9 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
                 let mut st = state.lock().unwrap();
                 if st.hooks.refuse_after_close {
                     st.refusing = true;
+                }
+                if st.hooks.fail_rdma_hello_after_close {
+                    st.hooks.rdma_address = None;
                 }
             }
             // Shut down rather than only drop: another handle to the socket
@@ -491,7 +554,8 @@ pub fn replay_on(
     replay_with(server, requests, kv_toml, connections, "resp")
 }
 
-/// [`replay_on`] with `protocol` (`resp` or `resp3`).
+/// [`replay_on`] with `protocol` (`resp`, `resp3`, or `dma` over libfabric's
+/// `tcp` provider against a server with [`Hooks::rdma_address`]).
 pub fn replay_with(
     server: &Server,
     requests: &[Request],
@@ -553,6 +617,20 @@ pub fn replay_file(
         .filter(|l| !l.trim().starts_with("general."))
         .collect::<Vec<_>>()
         .join("\n");
+    // `protocol = "dma"` runs one transfer per connection, over libfabric's
+    // software provider.
+    let (pipeline_depth, dma_toml) = if protocol == "dma" {
+        (
+            1,
+            if kv_toml.contains("[dma]") {
+                ""
+            } else {
+                "[dma]\nprovider = \"tcp\""
+            },
+        )
+    } else {
+        (4, "")
+    };
     let toml = format!(
         r#"
         [general]
@@ -565,7 +643,7 @@ pub fn replay_file(
 
         [connection]
         connections = {connections}
-        pipeline_depth = 4
+        pipeline_depth = {pipeline_depth}
 
         [workload.kv_replay]
         trace = "{trace}"
@@ -576,6 +654,8 @@ pub fn replay_file(
 
         [admin]
         format = "quiet"
+
+        {dma_toml}
         "#,
         trace = trace.display(),
         out = out.display(),
