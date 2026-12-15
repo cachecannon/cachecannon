@@ -1316,8 +1316,8 @@ fn kv_replay_largeobj_lmcache_inline() {
 }
 
 /// KV replay with `[resp] module = "largeobj"`, `client = "lmcache"`,
-/// `store_connections = 1`, `protocol = "resp3"`, and objects above
-/// `ZC_VALUE_THRESHOLD` (8192 B, zero-copy `fire_set_with_guard`): queued
+/// `store_connections = 1`, `protocol = "resp3"`, and 8192 B objects, above
+/// `ZC_VALUE_THRESHOLD` (zero-copy `fire_set_with_guard`): queued
 /// stores on the store connection use `BLOB.TCP_SET` and loads on the lookup
 /// connection use `BLOB.TCP_GET`.
 #[test]

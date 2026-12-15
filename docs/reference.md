@@ -105,22 +105,20 @@ key with a string, which `BLOB.TCP_GET` then answers with `WRONGTYPE`.
 server filled by an earlier run without the module must be flushed first. A server
 without the module answers the `BLOB.TCP_*` commands with an unknown-command
 error. The other commands the RESP path sends are unchanged: `HELLO 3` under
-`resp3`, the precheck `PING`, `DEL` for `[workload.commands] delete` and
-`[workload.trace_replay]`, which removes the module's keys like any other, and
-`EXISTS` for `[workload.kv_replay]` lookups. In cluster mode both commands
-declare the key as their first argument, so slot ownership and MOVED redirects
-apply to them as to GET and SET.
+`resp3`, the precheck `PING`, `EXISTS` for `[workload.kv_replay]` lookups, and
+`DEL` for `[workload.commands] delete` and the DELETE rows of
+`[workload.trace_replay]`. `DEL` removes the module's keys like any other. In
+cluster mode `BLOB.TCP_GET` and `BLOB.TCP_SET` declare the key as their first
+argument, so slot ownership and MOVED redirects apply to them as to GET and SET.
 
 Config load refuses `module = "largeobj"` with a protocol other than `resp` or
 `resp3`; `protocol = "dma"` with `[dma] module = "largeobj"` sends the module's
 RDMA commands. It also refuses `[workload.append]`. The append writers send
 plain `SET`, which replaces the module's keys with strings, and later
-`BLOB.TCP_GET`s of those keys answer `WRONGTYPE`. With `[workload.kv_replay]`,
-every GET and SET kv_replay sends—inline loads and stores, stores queued for
-`store_connections`, and both `client = "lmcache"` and `client = "vllm"`—uses
-`BLOB.TCP_GET` and `BLOB.TCP_SET`, while lookups continue to send `EXISTS`. The
-RESP workload sends no TTL, so every SET is the three-argument form
-`BLOB.TCP_SET` accepts.
+`BLOB.TCP_GET`s of those keys answer `WRONGTYPE`. `[workload.kv_replay]` is
+accepted: its GETs and SETs use the module's commands under both `client`
+settings, and its lookups send `EXISTS`. The RESP workload sends no TTL, so
+every SET is the three-argument form `BLOB.TCP_SET` accepts.
 
 ### Connection Settings
 
@@ -426,7 +424,7 @@ load- and store-priority connection has one GET or SET in flight.
 `connection.request_timeout` applies to every EXISTS, GET and SET.
 `[resp] module = "largeobj"` sends `BLOB.TCP_GET` and `BLOB.TCP_SET` in place
 of `GET` and `SET` on every connection (including `store_connections` and
-`load_connections`), while lookups continue to send `EXISTS`.
+`load_connections`). Lookups send `EXISTS`.
 `general.duration` is an upper bound: the run ends when every trace request
 has finished. Trace requests that finish
 during `general.warmup` are not recorded.
@@ -858,7 +856,8 @@ Single-line summary only:
 Supported commands:
 - `GET key` — Retrieve value
 - `SET key value` — Store value
-- `DEL key` — Delete, for a nonzero `delete` ratio
+- `DEL key` — Delete, for a nonzero `delete` ratio or a `[workload.trace_replay]` DELETE row
+- `EXISTS key` — `[workload.kv_replay]` lookup
 - `PING` — Connection health check
 - `HELLO 3` — Under `protocol = "resp3"`, once per connection
 
