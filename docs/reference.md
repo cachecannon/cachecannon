@@ -436,34 +436,42 @@ transfer's reply and has one registered receive buffer per connection
 (`connection.pipeline_depth = 1` is required), so `client = "lmcache"` would
 run a request's GETs serially on one connection and overstate load times.
 Lookup connections send the same `EXISTS` pipeline on the DMA connection's RESP
-control channel (the module's keys answer `EXISTS` like any other key) and skip
+control channel (the lookup relies on the module's keys answering `EXISTS` like
+any other key, which has not been checked against the real module) and skip
 registering a receive buffer. Each load- or store-priority connection runs one
 transfer at a time: each GET is the module's RDMA read (`BLOB.RDMA_GET`, or
 `DMA.GET` with `[dma] module = "vdma"`) into the connection's registered
 buffer, and each SET its RDMA write (`BLOB.RDMA_SET` or `DMA.SET`) from a
-window of the registered value pool the size of the object. The registered
-receive buffer is `[dma] buffer_capacity`, which defaults to the largest object
-and is checked against it when the run starts rather than against
-`workload.values.length`; receive-buffer registered memory is that times
-`load_connections + store_connections` (plus the read-only value pool
+window of the registered value pool the size of the object.
+
+The registered receive buffer is `[dma] buffer_capacity`, which defaults to the
+largest object and is checked against it when the run starts rather than
+against `workload.values.length`. Receive-buffer registered memory is that
+times `load_connections + store_connections` (plus the read-only value pool
 registered once per worker), against `RLIMIT_MEMLOCK`. Because payloads travel
 over libfabric rather than TCP, the TCP send pool is sized for the `EXISTS`
-lookup bursts and control commands without object payload bytes. The
-`requests_out` columns, the `kv_replay` results and the `kv_*` metrics are the
-same as over RESP. Per GET and SET, `bytes_rx` and `bytes_tx` count the object
-bytes moved over the fabric, as the `protocol = "dma"` workload does (lookups
-still count their RESP `EXISTS` framing); over RESP they count the bytes on the
-socket, framing included. A GET answered with nil (no transfer) after its
-`EXISTS` answered 1 counts in `kv_get_nil`. A transfer the server answers with
-an error ends the cached prefix at its chunk and counts in `request_errors`;
-any other failed transfer (the control channel, the fabric, or a receipt that
-fails its checks, such as `[dma] checksum = true` finding a mismatch) fails the
-request, counts it in `kv_requests_failed`, and drops the connection. Failed
-TCP connects, DMA handshakes and receive-buffer registrations count as connect
-failures for failing stranded queued work, as over RESP. The DMA path has not
-been run against the module yet: it is tested only over libfabric's `tcp`
-provider against an in-process server that answers the module's control
-commands without moving bytes over the fabric.
+lookup bursts and control commands without object payload bytes.
+
+The `requests_out` columns, the `kv_replay` results and the `kv_*` metrics are
+the same as over RESP. Per GET and SET, `bytes_rx` and `bytes_tx` count the
+object bytes moved over the fabric, as the `protocol = "dma"` workload does
+(lookups still count their RESP `EXISTS` framing); over RESP they count the
+bytes on the socket, framing included.
+
+A GET answered with nil (no transfer) after its `EXISTS` answered 1 counts in
+`kv_get_nil`. A transfer the server answers with an error reply ends the cached
+prefix at its chunk, counts in `request_errors`, and keeps the connection open.
+Any other failed transfer (the control channel, the fabric, a timeout, or a
+receipt that fails its checks, such as `[dma] checksum = true` finding a
+mismatch or a byte count exceeding buffer capacity) fails the request, counts
+it in `kv_requests_failed`, drops the connection, records the disconnect
+reason, and waits 100 ms before reconnecting. Failed TCP connects and DMA
+handshakes count as connect failures for failing stranded queued work, as over
+RESP. A receive-buffer registration failure (such as a low `RLIMIT_MEMLOCK`)
+ends the run with an error rather than retrying. The DMA path has not been run
+against the module yet: it is tested only over libfabric's `tcp` provider
+against an in-process server that answers the module's control commands without
+moving bytes over the fabric.
 
 Rejected at config load: protocols other than `resp`, `resp3` and `dma`;
 `protocol = "dma"` with `client = "lmcache"` (the default; requires

@@ -953,8 +953,10 @@ pub struct Dma {
     /// domains.
     #[serde(default)]
     pub interfaces: Vec<String>,
-    /// Registered buffer size per connection. Defaults to the workload's value length. Registered
-    /// memory multiplies with connection count, against `RLIMIT_MEMLOCK`.
+    /// Registered buffer size per connection. Defaults to the workload's value length, or under
+    /// `[workload.kv_replay]`, the trace's largest object. Registered memory multiplies with
+    /// connection count (under `[workload.kv_replay]`, `load_connections + store_connections`),
+    /// against `RLIMIT_MEMLOCK`.
     #[serde(default)]
     pub buffer_capacity: Option<usize>,
     /// Verify the CRC-32c the server returns with a read, and, under vdma, send one with each write.

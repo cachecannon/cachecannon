@@ -4894,7 +4894,7 @@ mod inflight_tests {
 // ── Utility functions ────────────────────────────────────────────────────
 
 /// Record disconnect reason metrics.
-fn record_disconnect_reason(reason: DisconnectReason) {
+pub(crate) fn record_disconnect_reason(reason: DisconnectReason) {
     match reason {
         DisconnectReason::Eof => metrics::DISCONNECTS_EOF.increment(),
         DisconnectReason::RecvError => metrics::DISCONNECTS_RECV_ERROR.increment(),

@@ -159,6 +159,9 @@ pub struct KvReplay {
     start: OnceLock<Instant>,
     /// Requests finished, replayed or failed.
     finished: AtomicUsize,
+    /// Fatal worker error that ends the replay immediately (such as a DMA
+    /// receive-buffer registration failure).
+    fatal_error: OnceLock<String>,
     log: Option<Mutex<BufWriter<File>>>,
 }
 
@@ -242,6 +245,7 @@ impl KvReplay {
             max_objects,
             start: OnceLock::new(),
             finished: AtomicUsize::new(0),
+            fatal_error: OnceLock::new(),
             log,
         })
     }
@@ -268,10 +272,27 @@ impl KvReplay {
         }
     }
 
-    /// The error that stopped the reader thread before the end of the
-    /// trace, if one did. The requests after it were not replayed.
-    pub fn trace_error(&self) -> Option<String> {
-        self.reader.error.get().cloned()
+    /// The error that stopped the replay, if one did: a fatal worker error
+    /// (such as a DMA receive-buffer registration failure), or a read error
+    /// that stopped the reader thread before the end of the trace (requests
+    /// after it were not replayed).
+    pub fn error(&self) -> Option<String> {
+        self.fatal_error
+            .get()
+            .or_else(|| self.reader.error.get())
+            .cloned()
+    }
+
+    /// Record a fatal worker error that ends the replay immediately. Only the
+    /// first error is kept.
+    #[cfg(feature = "dma")]
+    pub(crate) fn fail(&self, message: String) {
+        let _ = self.fatal_error.set(message);
+    }
+
+    /// True once a fatal worker error has been recorded via `fail`.
+    pub fn has_fatal_error(&self) -> bool {
+        self.fatal_error.get().is_some()
     }
 
     pub fn closed_loop(&self) -> bool {
@@ -1257,9 +1278,10 @@ thread_local! {
 ///
 /// `loads` of the worker's `connections` are load-priority connections and
 /// `stores` store connections (store-priority with `client = "vllm"`): the
-/// first connections to enter [`drive`] take those roles, load-priority
-/// first, and a connection entering it again after a reconnect takes one
-/// while fewer than `loads` or `stores` hold it.
+/// first connections to enter [`drive`] (or `drive_dma` under
+/// `protocol = "dma"`) take those roles, load-priority first, and a connection
+/// entering it again after a reconnect takes one while fewer than `loads` or
+/// `stores` hold it.
 pub(crate) fn start_dispatcher(
     kv: Arc<KvReplay>,
     shared: Arc<SharedState>,
@@ -1315,11 +1337,13 @@ pub(crate) fn dma_needs_receive_buffer() -> bool {
     dispatcher().is_some_and(|d| d.needs_priority_connection())
 }
 
-/// Note a failed connect attempt on this worker (including a failed `HELLO 3`
-/// or precheck PING on a new connection), or a connection closed before it
-/// ran a request. A request handed back while none of the worker's
+/// Note a failed connect attempt on this worker (including a failed `HELLO 3`,
+/// DMA handshake, or precheck PING on a new connection), or a connection closed
+/// before it ran a request. A request handed back while none of the worker's
 /// connections is connected is failed once a reconnect attempt has failed,
-/// rather than waiting for one that may never succeed.
+/// rather than waiting for one that may never succeed. Under `protocol = "dma"`,
+/// receive-buffer registration failure is fatal and ends the run instead of
+/// calling this.
 pub(crate) fn note_connect_failed() {
     if let Some(d) = dispatcher() {
         d.connect_failures.set(d.connect_failures.get() + 1);
@@ -2577,14 +2601,14 @@ mod tests {
             state.stopped.store(true, Ordering::Release);
         });
         kv.wait_read_ahead(&AtomicBool::new(true));
-        assert_eq!(kv.trace_error().as_deref(), Some("bad row"));
+        assert_eq!(kv.error().as_deref(), Some("bad row"));
         reader.join().unwrap();
 
         // Interrupted: returns although the reader has neither stopped nor
         // filled the channel.
         kv.reader = Arc::new(ReaderState::default());
         kv.wait_read_ahead(&AtomicBool::new(false));
-        assert_eq!(kv.trace_error(), None);
+        assert_eq!(kv.error(), None);
     }
 
     /// An empty channel while the reader is still running is "not ready",

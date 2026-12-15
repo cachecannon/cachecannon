@@ -510,16 +510,22 @@ pub fn run_benchmark_full(
 
         // Handle precheck -> prefill/warmup transition
         if current_phase == Phase::Precheck {
+            if kv_replay.as_ref().is_some_and(|kv| kv.has_fatal_error()) {
+                shared.set_phase(Phase::Stop);
+                actual_duration = Duration::ZERO;
+                break;
+            }
             let precheck_complete = shared.precheck_complete_count();
             if precheck_complete >= num_threads {
                 let elapsed = precheck_start.map_or(Duration::ZERO, |t| t.elapsed());
                 formatter.print_precheck_ok(elapsed);
-                // A read error in the trace's first READ_AHEAD requests is
-                // known now; stop before any trace request runs. The error
-                // is returned after the (empty) results.
+                // A read error in the trace's first READ_AHEAD requests (or a
+                // fatal worker error such as DMA receive-buffer registration
+                // failure) is known now; stop before any trace request runs.
+                // The error is returned after the (empty) results.
                 if let Some(ref kv) = kv_replay {
                     kv.wait_read_ahead(&running);
-                    if kv.trace_error().is_some() {
+                    if kv.error().is_some() {
                         shared.set_phase(Phase::Stop);
                         actual_duration = Duration::ZERO;
                         break;
@@ -744,8 +750,11 @@ pub fn run_benchmark_full(
         let saturation_done = saturation_state.as_ref().is_some_and(|s| s.is_completed());
         let has_saturation = config.workload.saturation_search.is_some();
         let time_done = elapsed >= warmup + duration;
-        // A KV replay also ends when every trace request has finished.
-        let kv_done = kv_replay.as_ref().is_some_and(|kv| kv.is_finished())
+        // A KV replay also ends when every trace request has finished, or on a
+        // fatal worker error (such as DMA receive-buffer registration failure).
+        let kv_done = kv_replay
+            .as_ref()
+            .is_some_and(|kv| kv.is_finished() || kv.has_fatal_error())
             || trace_replay.as_ref().is_some_and(|t| t.is_finished());
         if kv_done && running_start.is_none() {
             actual_duration = Duration::ZERO;
@@ -1143,7 +1152,7 @@ pub fn run_benchmark_full(
 
     // The results above cover the requests before the error; the run still
     // fails, because it did not replay the trace it was given.
-    if let Some(e) = kv_replay.as_ref().and_then(|kv| kv.trace_error()) {
+    if let Some(e) = kv_replay.as_ref().and_then(|kv| kv.error()) {
         return Err(e.into());
     }
     // A trace that finished with no request recorded: during warmup the run

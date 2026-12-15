@@ -20,8 +20,9 @@ use crate::metrics;
 use crate::worker::{
     CloseConn, DisconnectReason, InFlight, Phase, SharedWorkerState, check_resp_redirect_parsed,
     confirm_prefill_key, dispatcher, establish_connection, handed_to_new_owner,
-    max_routing_attempts, parse_resp_redirect, record_counters, recv_with_timeout,
-    resolve_tls_server_name, route_key, take_token, value_offset, wait_for_token, write_key,
+    max_routing_attempts, parse_resp_redirect, record_counters, record_disconnect_reason,
+    recv_with_timeout, resolve_tls_server_name, route_key, take_token, value_offset,
+    wait_for_token, write_key,
 };
 
 thread_local! {
@@ -218,7 +219,7 @@ pub(crate) async fn dma_connection_task(
         // paying it inside the measured phase would land in the latency histogram. Under
         // `kv_replay`, lookup-only connections only send EXISTS on the control channel, so they
         // skip registering a receive buffer.
-        let dma = if state.task_state.kv_replay.is_some() {
+        let dma = if let Some(ref kv) = state.task_state.kv_replay {
             let mut dma = match DmaClient::connect_without_buffer(client, fabric.clone(), dialect)
                 .await
             {
@@ -237,18 +238,16 @@ pub(crate) async fn dma_connection_task(
             if crate::kvreplay::dma_needs_receive_buffer()
                 && let Err(error) = dma.register_buffer(capacity)
             {
-                tracing::error!(
-                    worker = worker_id,
-                    %endpoint,
-                    capacity,
-                    "dma receive buffer registration failed: {error}"
+                let message = format!(
+                    "kv_replay: registering a {capacity}-byte receive buffer failed: {error}; \
+                     lower load_connections + store_connections or raise RLIMIT_MEMLOCK"
                 );
+                tracing::error!(worker = worker_id, %endpoint, "{message}");
+                kv.fail(message);
                 dma.close();
                 metrics::CONNECTIONS_ACTIVE.decrement();
                 metrics::CONNECTIONS_FAILED.increment();
-                crate::kvreplay::note_connect_failed();
-                ringline::sleep(Duration::from_millis(100)).await;
-                continue;
+                return;
             }
             dma
         } else {
@@ -302,6 +301,10 @@ pub(crate) async fn dma_connection_task(
         metrics::CONNECTIONS_ACTIVE.decrement();
         if let Err(reason) = reason {
             tracing::debug!(worker = worker_id, %endpoint, "disconnected: {reason:?}");
+            if state.task_state.kv_replay.is_some() {
+                record_disconnect_reason(reason);
+                ringline::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
 }

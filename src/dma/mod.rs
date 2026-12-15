@@ -10,6 +10,8 @@ pub mod fabric;
 
 pub use advertisement::{Advertisement, AdvertisementError, decode_hex, encode_hex};
 pub use checksum::checksum;
+#[doc(hidden)]
+pub use client::set_receive_buffer_registration_limit;
 pub(crate) use client::{DmaClient, Error as DmaClientError};
 pub use command::{
     Dialect, DmaCommand, DmaGetOptions, DmaSetOptions, TransferReceipt, TransferReply,

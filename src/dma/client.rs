@@ -5,6 +5,8 @@
 //! On `efa-direct` the client is a passive target. The transfer needs no local completion
 //! queue and no progress polling. The completion arrives via RESP response.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::dma::command::{self, DmaCommand, DmaGetOptions, DmaSetOptions, TransferReply};
 use crate::dma::{
     Advertisement, Dialect, DmaBuffer, DmaError, DmaFabric, RegionWindow, TransferReceipt,
@@ -12,6 +14,18 @@ use crate::dma::{
 use resp_proto::{Request, Value};
 
 use ringline_redis::Client;
+
+/// Process-wide cap on receive-buffer registrations (`usize::MAX` = unlimited).
+/// Used by integration tests to simulate `RLIMIT_MEMLOCK` exhaustion on
+/// providers that do not pin memory.
+static RECEIVE_BUFFER_REGISTRATION_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Allow at most `limit` receive-buffer registrations in this process, failing
+/// subsequent [`DmaClient::register_buffer`] calls with a fabric error.
+#[doc(hidden)]
+pub fn set_receive_buffer_registration_limit(limit: usize) {
+    RECEIVE_BUFFER_REGISTRATION_LIMIT.store(limit, Ordering::Relaxed);
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -71,6 +85,17 @@ impl DmaClient {
 
     /// Register a `capacity`-byte receive buffer for [`Self::get`].
     pub(crate) fn register_buffer(&mut self, capacity: usize) -> Result<(), Error> {
+        if RECEIVE_BUFFER_REGISTRATION_LIMIT.load(Ordering::Relaxed) != usize::MAX
+            && RECEIVE_BUFFER_REGISTRATION_LIMIT
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n != usize::MAX).then(|| n.checked_sub(1)).flatten()
+                })
+                .is_err()
+        {
+            return Err(Error::Dma(DmaError::Fabric(
+                "fi_mr_reg: Cannot allocate memory".into(),
+            )));
+        }
         let buffer = self
             .fabric
             .register(vec![0u8; capacity])
@@ -100,19 +125,26 @@ impl DmaClient {
     ///
     /// `None` if the key is absent. The value is the first `bytes_written` bytes of the buffer.
     pub(crate) async fn get(&mut self, key: &[u8]) -> Result<Option<TransferReceipt>, Error> {
-        let (advertisement, capacity) = {
+        let mut options = DmaGetOptions::default();
+        if self.checksum {
+            options = options.with_checksum();
+        }
+        let (command, capacity) = {
             let buffer = self.buffer.as_ref().ok_or_else(|| {
                 Error::Dma(DmaError::Configuration(
                     "dma get requires a registered receive buffer".into(),
                 ))
             })?;
-            (buffer.advertisement().clone(), buffer.capacity())
+            let capacity = buffer.capacity();
+            let command = command::get(
+                self.dialect,
+                buffer.advertisement(),
+                key,
+                capacity,
+                &options,
+            )?;
+            (command, capacity)
         };
-        let mut options = DmaGetOptions::default();
-        if self.checksum {
-            options = options.with_checksum();
-        }
-        let command = command::get(self.dialect, &advertisement, key, capacity, &options)?;
         let receipt = self.transfer(&command).await?.receipt()?;
         if let Some(receipt) = receipt.as_ref() {
             // verify count from the server
