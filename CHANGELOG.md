@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `[workload.kv_replay]` works with `[resp] module = "largeobj"`. Config load refused it with
+  "does not support [workload.kv_replay]". GETs and SETs are sent as `BLOB.TCP_GET` and
+  `BLOB.TCP_SET` under both `client` settings, and lookups send `EXISTS`. It has been tested
+  against an in-process server only, not against the module.
+
 ### Fixed
 - The release workflow failed to sign .rpm packages on GitHub's Ubuntu 26.04 runners (RPM 6), so
   v0.1.0 was tagged but its .deb and .rpm packages and its GitHub release were never published.
