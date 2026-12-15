@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `[workload.kv_replay]` accepts `[resp] module = "largeobj"` with `protocol = "resp"` or
+  `"resp3"`. Every GET and SET kv_replay sends—inline loads and stores, stores queued for
+  `store_connections`, and both `client = "lmcache"` and `client = "vllm"`—uses `BLOB.TCP_GET`
+  and `BLOB.TCP_SET`, while lookups continue to send `EXISTS`.
+
 ### Fixed
 - The release workflow failed to sign .rpm packages on GitHub's Ubuntu 26.04 runners (RPM 6), so
   v0.1.0 was tagged but its .deb and .rpm packages and its GitHub release were never published.

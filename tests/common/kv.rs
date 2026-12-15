@@ -74,6 +74,11 @@ pub struct Hooks {
     /// With `close_all_after_sets`: from then on accept connections and shut
     /// each down at once.
     pub drop_new_after_close_all: bool,
+    /// Require the large-object module's TCP commands (`BLOB.TCP_GET` and
+    /// `BLOB.TCP_SET`): store keys as module values, answer plain `GET` and
+    /// `SET` with `WRONGTYPE`, and reject wrong argument counts on
+    /// `BLOB.TCP_*`.
+    pub largeobj: bool,
 }
 
 #[derive(Default)]
@@ -206,9 +211,10 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
                 conn,
                 at: Instant::now(),
             });
-            match cmd.as_str() {
-                "PING" => b"+PONG\r\n".to_vec(),
-                "EXISTS" => {
+            match (cmd.as_str(), st.hooks.largeobj) {
+                ("PING", _) => b"+PONG\r\n".to_vec(),
+                ("HELLO", _) => b"+OK\r\n".to_vec(),
+                ("EXISTS", _) => {
                     let found = st.store.contains_key(&key);
                     if found && st.hooks.evict_after_exists.as_ref() == Some(&key) {
                         st.hooks.evict_after_exists = None;
@@ -216,7 +222,18 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
                     }
                     format!(":{}\r\n", u8::from(found)).into_bytes()
                 }
-                "GET" => {
+                ("BLOB.TCP_GET", true) if args.len() != 2 => {
+                    b"-ERR wrong number of arguments for 'blob.tcp_get' command\r\n".to_vec()
+                }
+                ("BLOB.TCP_SET", true) if args.len() != 3 => {
+                    b"-ERR wrong number of arguments for 'blob.tcp_set' command\r\n".to_vec()
+                }
+                ("GET" | "SET", true) => {
+                    b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+                        .to_vec()
+                }
+                ("BLOB.TCP_GET" | "BLOB.TCP_SET", false) => b"-ERR unknown command\r\n".to_vec(),
+                ("GET", false) | ("BLOB.TCP_GET", true) => {
                     if st.hooks.delay_get.as_ref().is_some_and(|(k, _)| *k == key) {
                         delay = st.hooks.delay_get.take().map(|(_, d)| d);
                     }
@@ -236,7 +253,7 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
                         None => b"$-1\r\n".to_vec(),
                     }
                 }
-                "SET" => {
+                ("SET", false) | ("BLOB.TCP_SET", true) => {
                     if st.hooks.delay_set.as_ref().is_some_and(|(k, _)| *k == key) {
                         delay = st.hooks.delay_set.take().map(|(_, d)| d);
                     }
@@ -279,7 +296,9 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
                     }
                     b"+OK\r\n".to_vec()
                 }
-                "DEL" => format!(":{}\r\n", u8::from(st.store.remove(&key).is_some())).into_bytes(),
+                ("DEL", _) => {
+                    format!(":{}\r\n", u8::from(st.store.remove(&key).is_some())).into_bytes()
+                }
                 _ => b"+OK\r\n".to_vec(),
             }
         };

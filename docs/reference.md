@@ -105,8 +105,9 @@ key with a string, which `BLOB.TCP_GET` then answers with `WRONGTYPE`.
 server filled by an earlier run without the module must be flushed first. A server
 without the module answers the `BLOB.TCP_*` commands with an unknown-command
 error. The other commands the RESP path sends are unchanged: `HELLO 3` under
-`resp3`, the precheck `PING`, and `DEL` for `[workload.commands] delete`, which
-removes the module's keys like any other. In cluster mode both commands
+`resp3`, the precheck `PING`, `DEL` for `[workload.commands] delete` and
+`[workload.trace_replay]`, which removes the module's keys like any other, and
+`EXISTS` for `[workload.kv_replay]` lookups. In cluster mode both commands
 declare the key as their first argument, so slot ownership and MOVED redirects
 apply to them as to GET and SET.
 
@@ -114,10 +115,12 @@ Config load refuses `module = "largeobj"` with a protocol other than `resp` or
 `resp3`; `protocol = "dma"` with `[dma] module = "largeobj"` sends the module's
 RDMA commands. It also refuses `[workload.append]`. The append writers send
 plain `SET`, which replaces the module's keys with strings, and later
-`BLOB.TCP_GET`s of those keys answer `WRONGTYPE`. It also refuses
-`[workload.kv_replay]`, a combination not run against the module. The RESP
-workload sends no TTL, so every SET is the three-argument form `BLOB.TCP_SET`
-accepts.
+`BLOB.TCP_GET`s of those keys answer `WRONGTYPE`. With `[workload.kv_replay]`,
+every GET and SET kv_replay sends—inline loads and stores, stores queued for
+`store_connections`, and both `client = "lmcache"` and `client = "vllm"`—uses
+`BLOB.TCP_GET` and `BLOB.TCP_SET`, while lookups continue to send `EXISTS`. The
+RESP workload sends no TTL, so every SET is the three-argument form
+`BLOB.TCP_SET` accepts.
 
 ### Connection Settings
 
@@ -421,6 +424,9 @@ request has in flight, or with `store_connections` the SETs one store
 connection has in flight; with `client = "vllm"` it does not apply, as each
 load- and store-priority connection has one GET or SET in flight.
 `connection.request_timeout` applies to every EXISTS, GET and SET.
+`[resp] module = "largeobj"` sends `BLOB.TCP_GET` and `BLOB.TCP_SET` in place
+of `GET` and `SET` on every connection (including `store_connections` and
+`load_connections`), while lookups continue to send `EXISTS`.
 `general.duration` is an upper bound: the run ends when every trace request
 has finished. Trace requests that finish
 during `general.warmup` are not recorded.

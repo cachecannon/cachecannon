@@ -1255,3 +1255,166 @@ fn kv_replay_vllm_client_get_on_a_failed_connection_fails_its_request() {
         },
     );
 }
+
+/// Assert every command `server` saw belongs to the large-object TCP subset
+/// (`PING`, `HELLO`, `EXISTS`, `BLOB.TCP_GET`, `BLOB.TCP_SET`), with zero
+/// plain `GET` or `SET` and zero request errors.
+fn assert_only_largeobj_commands(server: &Server) {
+    let log = server.log();
+    for op in &log {
+        assert!(
+            matches!(
+                op.cmd.as_str(),
+                "PING" | "HELLO" | "EXISTS" | "BLOB.TCP_GET" | "BLOB.TCP_SET"
+            ),
+            "unexpected command under [resp] module = \"largeobj\": {op:?}"
+        );
+    }
+    assert!(server.ops("GET").is_empty(), "plain GET sent: {log:?}");
+    assert!(server.ops("SET").is_empty(), "plain SET sent: {log:?}");
+    assert_eq!(metrics::REQUEST_ERRORS.value(), 0);
+    assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+}
+
+/// KV replay with `[resp] module = "largeobj"` and `client = "lmcache"`
+/// (inline loads and stores, copied `fire_set` below `ZC_VALUE_THRESHOLD`):
+/// every GET and SET uses `BLOB.TCP_GET` and `BLOB.TCP_SET`, while lookups
+/// send `EXISTS`.
+#[test]
+fn kv_replay_largeobj_lmcache_inline() {
+    common::kv::isolated("kv_replay_largeobj_lmcache_inline", || {
+        let ct = CHUNK_TOKENS;
+        let server = Server::with_hooks(Hooks {
+            largeobj: true,
+            ..Default::default()
+        });
+        let rows = replay(
+            &server,
+            &[
+                request(1, 0, &[1, 2], 2 * ct + 3),
+                request(2, 1, &[1, 2, 3], 3 * ct + 3),
+            ],
+            "[resp]\nmodule = \"largeobj\"",
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_only_largeobj_commands(&server);
+
+        let r2 = &rows[1];
+        assert_eq!(r2.req_id, 2);
+        assert_eq!((r2.lookup_hit_chunks, r2.hit_chunks), (2, 2), "{r2:?}");
+        assert_eq!((r2.gets, r2.get_nil, r2.sets), (2, 0, 1), "{r2:?}");
+        assert_eq!(r2.cached_tokens, u64::from(2 * ct), "{r2:?}");
+        assert_eq!(r2.new_tokens, u64::from(ct + 3), "{r2:?}");
+
+        assert_eq!(server.ops("BLOB.TCP_GET"), vec![key(1, 0), key(2, 0)]);
+        assert_eq!(
+            server.ops("BLOB.TCP_SET"),
+            vec![key(1, 0), key(2, 0), key(3, 0)]
+        );
+        assert_eq!(server.value_len(&key(1, 0)), Some(4 * ct as usize));
+    });
+}
+
+/// KV replay with `[resp] module = "largeobj"`, `client = "lmcache"`,
+/// `store_connections = 1`, `protocol = "resp3"`, and objects above
+/// `ZC_VALUE_THRESHOLD` (8192 B, zero-copy `fire_set_with_guard`): queued
+/// stores on the store connection use `BLOB.TCP_SET` and loads on the lookup
+/// connection use `BLOB.TCP_GET`.
+#[test]
+fn kv_replay_largeobj_lmcache_store_connections() {
+    common::kv::isolated("kv_replay_largeobj_lmcache_store_connections", || {
+        let ct = CHUNK_TOKENS;
+        let server = Server::with_hooks(Hooks {
+            largeobj: true,
+            ..Default::default()
+        });
+        let rows = replay_with(
+            &server,
+            &[
+                request(1, 0, &[1, 2], 2 * ct + 3),
+                request(2, 300, &[1, 2, 3], 3 * ct + 3),
+            ],
+            "speedup = 1\nkv_bytes_per_token = 512\nstore_connections = 1\n\
+             [resp]\nmodule = \"largeobj\"",
+            2,
+            "resp3",
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_only_largeobj_commands(&server);
+
+        let r2 = rows.iter().find(|r| r.req_id == 2).unwrap();
+        assert_eq!((r2.lookup_hit_chunks, r2.hit_chunks), (2, 2), "{r2:?}");
+        assert_eq!((r2.gets, r2.get_nil, r2.sets), (2, 0, 1), "{r2:?}");
+        assert_eq!(r2.cached_tokens, u64::from(2 * ct), "{r2:?}");
+        assert_eq!(server.ops("BLOB.TCP_GET"), vec![key(1, 0), key(2, 0)]);
+        assert_eq!(
+            server.ops("BLOB.TCP_SET"),
+            vec![key(1, 0), key(2, 0), key(3, 0)]
+        );
+        assert_eq!(server.value_len(&key(1, 0)), Some(512 * ct as usize));
+        assert!(!server.ops("HELLO").is_empty(), "expected HELLO 3");
+
+        // Every queued store ran on the store connection, separate from the
+        // lookup/load connection.
+        let log = server.log();
+        let lookup_conn = log.iter().find(|o| o.cmd == "EXISTS").unwrap().conn;
+        for op in log.iter().filter(|o| o.cmd == "BLOB.TCP_SET") {
+            assert_ne!(
+                op.conn, lookup_conn,
+                "queued store ran on the lookup connection: {op:?}"
+            );
+        }
+    });
+}
+
+/// KV replay with `[resp] module = "largeobj"` and `client = "vllm"`
+/// (`load_connections = 1`, `store_connections = 1`): lookup connections send
+/// `EXISTS`, and load/store priority connections send `BLOB.TCP_GET` and
+/// `BLOB.TCP_SET`.
+#[test]
+fn kv_replay_largeobj_vllm_client() {
+    common::kv::isolated("kv_replay_largeobj_vllm_client", || {
+        let ct = CHUNK_TOKENS;
+        let server = Server::with_hooks(Hooks {
+            largeobj: true,
+            ..Default::default()
+        });
+        let rows = replay_on(
+            &server,
+            &[
+                request(1, 0, &[1, 2], 2 * ct + 3),
+                request(2, 300, &[1, 2, 3], 3 * ct + 3),
+            ],
+            "speedup = 1\nclient = \"vllm\"\nload_connections = 1\nstore_connections = 1\n\
+             [resp]\nmodule = \"largeobj\"",
+            3,
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_only_largeobj_commands(&server);
+
+        let r2 = rows.iter().find(|r| r.req_id == 2).unwrap();
+        assert_eq!((r2.lookup_hit_chunks, r2.hit_chunks), (2, 2), "{r2:?}");
+        assert_eq!((r2.gets, r2.get_nil, r2.sets), (2, 0, 1), "{r2:?}");
+        assert_eq!(r2.cached_tokens, u64::from(2 * ct), "{r2:?}");
+
+        let mut gets = server.ops("BLOB.TCP_GET");
+        gets.sort();
+        assert_eq!(gets, vec![key(1, 0), key(2, 0)]);
+        let mut sets = server.ops("BLOB.TCP_SET");
+        sets.sort();
+        assert_eq!(sets, vec![key(1, 0), key(2, 0), key(3, 0)]);
+        assert_eq!(server.value_len(&key(1, 0)), Some(4 * ct as usize));
+
+        let log = server.log();
+        let lookup_conn = log.iter().find(|o| o.cmd == "EXISTS").unwrap().conn;
+        for op in log
+            .iter()
+            .filter(|o| matches!(o.cmd.as_str(), "BLOB.TCP_GET" | "BLOB.TCP_SET"))
+        {
+            assert_ne!(
+                op.conn, lookup_conn,
+                "vllm task ran on the lookup connection: {op:?}"
+            );
+        }
+    });
+}

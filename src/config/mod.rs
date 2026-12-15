@@ -987,7 +987,8 @@ pub enum DmaModule {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Resp {
     /// Which server module is on the other end. This selects the command names GETs and SETs are
-    /// sent under; every other command the RESP path sends (`PING`, `HELLO 3`, `DEL`) is unchanged.
+    /// sent under; every other command the RESP path sends (`PING`, `HELLO 3`, `DEL`, `EXISTS`) is
+    /// unchanged.
     #[serde(default)]
     pub module: RespModule,
 }
@@ -1105,8 +1106,8 @@ impl Config {
     }
 
     /// `[resp] module` renames GET and SET on the RESP workload path only. Refuses it with a
-    /// protocol other than resp or resp3, with `[workload.append]` (its writers send plain SET to
-    /// the same keys), and with `[workload.kv_replay]` (not run against the module).
+    /// protocol other than resp or resp3, and with `[workload.append]` (its writers send plain SET
+    /// to the same keys).
     fn validate_resp_module(&self) -> Result<(), ConfigError> {
         let name = match self.resp.module {
             RespModule::None => return Ok(()),
@@ -1124,10 +1125,6 @@ impl Config {
         // turns the key into a string, which BLOB.TCP_GET then answers with WRONGTYPE.
         if self.workload.append.is_some() {
             return refuse("does not support [workload.append]");
-        }
-        // Not run against the module.
-        if self.workload.kv_replay.is_some() {
-            return refuse("does not support [workload.kv_replay]");
         }
         Ok(())
     }
@@ -3032,17 +3029,30 @@ mod append_config_tests {
     }
 
     #[test]
-    fn resp_module_refuses_kv_replay() {
-        let err = resp_module_config(
+    fn resp_module_accepts_kv_replay() {
+        for protocol in ["resp", "resp3"] {
+            let config = resp_module_config(
+                protocol,
+                "[workload.kv_replay]\ntrace = \"t.parquet\"\nkv_bytes_per_token = 4",
+            )
+            .unwrap();
+            assert_eq!(config.resp.module, RespModule::LargeObj);
+            assert!(config.workload.kv_replay.is_some());
+        }
+        resp_module_config(
             "resp",
-            "[workload.kv_replay]\ntrace = \"t.parquet\"\nkv_bytes_per_token = 4",
+            "[general]\nthreads = 1\n[connection]\nconnections = 2\n\
+             [workload.kv_replay]\ntrace = \"t.parquet\"\nkv_bytes_per_token = 4\n\
+             store_connections = 1",
         )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("does not support [workload.kv_replay]"),
-            "{err}"
-        );
+        .unwrap();
+        resp_module_config(
+            "resp",
+            "[general]\nthreads = 1\n[connection]\nconnections = 3\n\
+             [workload.kv_replay]\ntrace = \"t.parquet\"\nkv_bytes_per_token = 4\n\
+             client = \"vllm\"\nload_connections = 1\nstore_connections = 1",
+        )
+        .unwrap();
     }
 
     #[cfg(feature = "dma")]
