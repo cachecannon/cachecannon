@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.1.0 was tagged but its .deb and .rpm packages and its GitHub release were never published.
   v0.1.1 carries the same fix and is the first 0.1 release with published packages.
 
+### Security
+- serde_json is updated from 1.0.150 to 1.0.157 for RUSTSEC-2026-0650 (stack overflow parsing a
+  `Value`), RUSTSEC-2026-0649 (`RawValue` from a `Map` skips validation) and RUSTSEC-2026-0659
+  (non-UTF-8 error message for a `bool` map key).
+
 ## [0.1.0] - 2026-11-26
 
 ### Added
