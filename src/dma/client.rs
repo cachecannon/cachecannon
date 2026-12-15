@@ -20,6 +20,9 @@ use ringline_redis::Client;
 /// providers that do not pin memory.
 static RECEIVE_BUFFER_REGISTRATION_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+/// Receive-buffer registrations attempted in this process.
+static RECEIVE_BUFFER_REGISTRATIONS: AtomicUsize = AtomicUsize::new(0);
+
 /// Allow at most `limit` receive-buffer registrations in this process, failing
 /// subsequent [`DmaClient::register_buffer`] calls with a fabric error.
 #[doc(hidden)]
@@ -85,12 +88,8 @@ impl DmaClient {
 
     /// Register a `capacity`-byte receive buffer for [`Self::get`].
     pub(crate) fn register_buffer(&mut self, capacity: usize) -> Result<(), Error> {
-        if RECEIVE_BUFFER_REGISTRATION_LIMIT.load(Ordering::Relaxed) != usize::MAX
-            && RECEIVE_BUFFER_REGISTRATION_LIMIT
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    (n != usize::MAX).then(|| n.checked_sub(1)).flatten()
-                })
-                .is_err()
+        if RECEIVE_BUFFER_REGISTRATIONS.fetch_add(1, Ordering::Relaxed)
+            >= RECEIVE_BUFFER_REGISTRATION_LIMIT.load(Ordering::Relaxed)
         {
             return Err(Error::Dma(DmaError::Fabric(
                 "fi_mr_reg: Cannot allocate memory".into(),

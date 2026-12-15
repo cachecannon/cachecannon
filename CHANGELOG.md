@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and skip registering a receive buffer; load- and store-priority connections run one
   `BLOB.RDMA_GET`/`BLOB.RDMA_SET` (or `DMA.GET`/`DMA.SET`) at a time. `[dma] buffer_capacity`
   defaults to the largest object and is checked against it when the run starts; a smaller one fails
-  the run, and a receive-buffer registration failure (such as a low `RLIMIT_MEMLOCK`) stops the run
-  with an error. Disconnects record disconnect reasons and back off before reconnecting, matching
+  the run, and a receive-buffer registration failure (for example because `RLIMIT_MEMLOCK` is too
+  low) stops the run with an error. Disconnects record disconnect reasons and back off before reconnecting, matching
   RESP. Outcomes, `requests_out` rows and `kv_*` metrics match the RESP path;
   `bytes_rx`/`bytes_tx` count object bytes moved over the fabric. Not yet run against the module
   (including whether the module's keys answer `EXISTS` as assumed): tested over libfabric's `tcp`

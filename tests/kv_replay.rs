@@ -1659,7 +1659,7 @@ fn kv_replay_over_dma_fails_run_when_receive_buffer_registration_fails() {
             let (result, rows) = replay_file(
                 &server,
                 trace,
-                "client = \"vllm\"\nload_connections = 1\nstore_connections = 1",
+                "general.duration = \"300s\"\nclient = \"vllm\"\nload_connections = 1\nstore_connections = 1",
                 3,
                 "dma",
             );
@@ -1677,7 +1677,57 @@ fn kv_replay_over_dma_fails_run_when_receive_buffer_registration_fails() {
                 "{err}"
             );
             assert!(rows.is_empty(), "{rows:?}");
-            assert!(took < RUN_BOUND, "the run took {took:?}");
+            // Half of `duration`: a run that does not stop on the error ends
+            // with the same error, but only at `duration`.
+            assert!(took < Duration::from_secs(150), "the run took {took:?}");
+        },
+    );
+}
+
+/// The same failure on a reconnect while the replay runs: the load-priority
+/// connection registers at startup, the server closes it, and the registration
+/// on its reconnect fails. The run stops with the error and keeps the row of
+/// the request that finished.
+#[cfg(feature = "dma")]
+#[test]
+fn kv_replay_over_dma_fails_run_when_registration_fails_on_reconnect() {
+    common::kv::isolated(
+        "kv_replay_over_dma_fails_run_when_registration_fails_on_reconnect",
+        || {
+            let ct = CHUNK_TOKENS;
+            let (_fabric, address) = rdma_address();
+            let server = Server::with_hooks(Hooks {
+                close_after_sets: Some((1, Duration::from_millis(50))),
+                rdma_address: Some(address),
+                ..Default::default()
+            });
+            cachecannon::dma::set_receive_buffer_registration_limit(1);
+            // The closed connection is noticed when request 2's SET is queued.
+            // Request 3 is due after the bound below, so the trace does not
+            // finish first.
+            let trace = write_trace(&[
+                request(1, 0, &[1], ct),
+                request(2, 2000, &[2], ct),
+                request(3, 200_000, &[3], ct),
+            ]);
+            let started = std::time::Instant::now();
+            let (result, rows) = replay_file(
+                &server,
+                trace,
+                "general.duration = \"300s\"\nspeedup = 1\nclient = \"vllm\"\nload_connections = 1",
+                2,
+                "dma",
+            );
+            let took = started.elapsed();
+            let err = result.unwrap_err();
+            assert!(err.contains("receive buffer failed:"), "{err}");
+            assert_eq!(
+                rows.iter().map(|r| r.req_id).collect::<Vec<_>>(),
+                [1],
+                "{rows:?}"
+            );
+            assert_eq!(server.ops("BLOB.RDMA_SET"), vec![key(1, 0)]);
+            assert!(took < Duration::from_secs(150), "the run took {took:?}");
         },
     );
 }
@@ -1733,7 +1783,7 @@ fn kv_replay_over_dma_disconnect_on_get_timeout_counts_timeout() {
             let ct = CHUNK_TOKENS;
             let (_fabric, address) = rdma_address();
             let server = Server::with_hooks(Hooks {
-                delay_get: Some((key(1, 0), Duration::from_millis(1500))),
+                delay_get: Some((key(1, 0), Duration::from_secs(3))),
                 rdma_address: Some(address),
                 ..Default::default()
             });
@@ -1742,9 +1792,9 @@ fn kv_replay_over_dma_disconnect_on_get_timeout_counts_timeout() {
                 &[
                     request(1, 0, &[1], ct),
                     request(2, 300, &[1], ct),
-                    request(3, 1000, &[3], ct),
+                    request(3, 2500, &[3], ct),
                 ],
-                "connection.request_timeout = \"250ms\"\nspeedup = 1\nclient = \"vllm\"\nload_connections = 1",
+                "connection.request_timeout = \"1s\"\nspeedup = 1\nclient = \"vllm\"\nload_connections = 1",
                 2,
                 "dma",
             );

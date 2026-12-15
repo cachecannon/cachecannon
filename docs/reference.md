@@ -467,8 +467,8 @@ mismatch or a byte count exceeding buffer capacity) fails the request, counts
 it in `kv_requests_failed`, drops the connection, records the disconnect
 reason, and waits 100 ms before reconnecting. Failed TCP connects and DMA
 handshakes count as connect failures for failing stranded queued work, as over
-RESP. A receive-buffer registration failure (such as a low `RLIMIT_MEMLOCK`)
-ends the run with an error rather than retrying. The DMA path has not been run
+RESP. A receive-buffer registration failure (for example because `RLIMIT_MEMLOCK`
+is too low) ends the run with an error rather than retrying. The DMA path has not been run
 against the module yet: it is tested only over libfabric's `tcp` provider
 against an in-process server that answers the module's control commands without
 moving bytes over the fabric.

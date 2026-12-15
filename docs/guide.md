@@ -516,8 +516,8 @@ sends its own EXISTS.
   their requests, when none of the worker's load- or store-priority
   connections is in its loop and a connect attempt has failed since they were
   queued (including a failed DMA handshake under `protocol = "dma"`). Under
-  `protocol = "dma"`, a receive-buffer registration failure (such as a low
-  `RLIMIT_MEMLOCK`) is not retried as a connect failure: it ends the run with
+  `protocol = "dma"`, a receive-buffer registration failure (for example because
+  `RLIMIT_MEMLOCK` is too low) is not retried as a connect failure: it ends the run with
   an error instead.
 
 ## Prefill
