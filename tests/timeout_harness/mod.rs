@@ -9,17 +9,26 @@
 //! unanswered request the client's FIN arrived. A client that left the close
 //! to the drop after the sleep would take the timeout plus 100 ms; one that
 //! closed without waiting for the deadline would take less than the timeout.
+//!
+//! The run lasts until the server has recorded [`SAMPLES`] closes, so a slow
+//! host takes longer instead of recording fewer.
 
 use cachecannon::{ColorMode, Config, OutputFormat, create_formatter, run_benchmark_full};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
 const RECONNECT_SLEEP: Duration = Duration::from_millis(100);
 const CONNECTIONS: usize = 2;
+/// Closes to record. At most one per 250 ms per connection, so about 1.25 s.
+const SAMPLES: usize = 10;
+/// How long to wait for them, from before the run's startup. Startup fills a
+/// 1 GiB value pool, which takes several seconds in a debug build.
+const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 /// Read one CRLF-terminated line, without the CRLF. `None` at EOF.
 fn read_line(reader: &mut impl BufRead) -> Option<Vec<u8>> {
@@ -31,11 +40,25 @@ fn read_line(reader: &mut impl BufRead) -> Option<Vec<u8>> {
     Some(line)
 }
 
+/// Sleep for `delay` in steps of at most 1 ms. macOS may extend a sleep by more
+/// than its length when it throttles the process: one 50 ms sleep took about
+/// 190 ms under `taskpolicy -c utility`, and 1 ms steps took 53 ms. A reply
+/// later than the request timeout times out the request it answers, and that
+/// connection never sends the unanswered request being measured.
+fn sleep_in_steps(delay: Duration) {
+    let start = Instant::now();
+    while let Some(left) = delay.checked_sub(start.elapsed())
+        && !left.is_zero()
+    {
+        std::thread::sleep(left.min(Duration::from_millis(1)));
+    }
+}
+
 /// Answer `PING` with `+PONG`, and the first `answered` other commands after
 /// `reply_delay` (`GET` with a miss, anything else with `+OK`). Returns the
-/// time from the first unanswered command to EOF and the time of EOF, or
-/// `None` if every command was answered.
-fn serve(stream: TcpStream, answered: usize, reply_delay: Duration) -> Option<(Duration, Instant)> {
+/// time from the first unanswered command to EOF, or `None` if every command
+/// was answered.
+fn serve(stream: TcpStream, answered: usize, reply_delay: Duration) -> Option<Duration> {
     use std::io::Write;
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
@@ -63,7 +86,7 @@ fn serve(stream: TcpStream, answered: usize, reply_delay: Duration) -> Option<(D
             b"+PONG\r\n"
         } else if others < answered {
             others += 1;
-            std::thread::sleep(reply_delay);
+            sleep_in_steps(reply_delay);
             if name == b"GET" {
                 b"$-1\r\n"
             } else {
@@ -80,42 +103,65 @@ fn serve(stream: TcpStream, answered: usize, reply_delay: Duration) -> Option<(D
             first_unanswered = Some(Instant::now());
         }
     }
-    let eof = Instant::now();
-    first_unanswered.map(|t| (eof - t, eof))
+    first_unanswered.map(|t| t.elapsed())
 }
 
-fn spawn(
-    closes: Arc<Mutex<Vec<(Duration, Instant)>>>,
-    answered: usize,
-    reply_delay: Duration,
-) -> SocketAddr {
+/// Serve each connection on its own thread, and send what [`serve`] returns
+/// for it to `closes`.
+fn spawn(closes: Sender<Option<Duration>>, answered: usize, reply_delay: Duration) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let closes = Arc::clone(&closes);
+            let closes = closes.clone();
             std::thread::spawn(move || {
-                if let Some(d) = serve(stream, answered, reply_delay) {
-                    closes.lock().unwrap().push(d);
-                }
+                // Nothing receives once the samples are collected.
+                let _ = closes.send(serve(stream, answered, reply_delay));
             });
         }
     });
     addr
 }
 
-/// Run 2 s against a server that answers `answered` commands per connection,
-/// each after `reply_delay`, and return each connection's time from first
-/// unanswered request to FIN, sorted. Depth 1: each request is fired after the
-/// previous reply, so a delayed reply leaves the next request's deadline after
-/// the running timer's.
-pub fn closes(answered: usize, reply_delay: Duration) -> Vec<Duration> {
-    let closes = Arc::new(Mutex::new(Vec::new()));
-    let addr = spawn(Arc::clone(&closes), answered, reply_delay);
+/// The closes recorded by a run.
+pub struct Closes {
+    /// Each connection's time from first unanswered request to FIN, sorted.
+    times: Vec<Duration>,
+    /// Connections that ended without sending an unanswered request.
+    without_sample: usize,
+}
+
+/// Receive until [`SAMPLES`] closes are recorded or [`TIME_LIMIT`] passes.
+fn collect(closes: &Receiver<Option<Duration>>) -> Closes {
+    let start = Instant::now();
+    let mut times = Vec::new();
+    let mut without_sample = 0;
+    while times.len() < SAMPLES {
+        match closes.recv_timeout(TIME_LIMIT.saturating_sub(start.elapsed())) {
+            Ok(Some(time)) => times.push(time),
+            Ok(None) => without_sample += 1,
+            Err(_) => break,
+        }
+    }
+    times.sort();
+    Closes {
+        times,
+        without_sample,
+    }
+}
+
+/// Run against a server that answers `answered` commands per connection, each
+/// after `reply_delay`, until [`SAMPLES`] connections have been closed with a
+/// request unanswered or [`TIME_LIMIT`] passes. Depth 1: each request is fired
+/// after the previous reply, so a delayed reply leaves the next request's
+/// deadline after the running timer's.
+pub fn closes(answered: usize, reply_delay: Duration) -> Closes {
+    let (tx, rx) = channel();
+    let addr = spawn(tx, answered, reply_delay);
     let toml = format!(
         r#"
         [general]
-        duration = "2s"
+        duration = "{}s"
         warmup = "0s"
         threads = 1
 
@@ -134,6 +180,8 @@ pub fn closes(answered: usize, reply_delay: Duration) -> Vec<Duration> {
         [admin]
         format = "quiet"
         "#,
+        // Longer than the collector waits, so that the collector ends the run.
+        2 * TIME_LIMIT.as_secs(),
         REQUEST_TIMEOUT.as_millis()
     );
     let path = std::env::temp_dir().join(format!(
@@ -143,38 +191,39 @@ pub fn closes(answered: usize, reply_delay: Duration) -> Vec<Duration> {
     std::fs::write(&path, toml).unwrap();
     let config = Config::load(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
-    // Every connection ends in a timeout; the outcome of the run is not what is
-    // tested.
-    let result = run_benchmark_full(
+    // Stop the run only after collecting: the shutdown closes the open
+    // connections whatever their requests' age, and those closes must not be
+    // recorded.
+    let running = Arc::new(AtomicBool::new(true));
+    let collector = std::thread::spawn({
+        let running = Arc::clone(&running);
+        move || {
+            let closes = collect(&rx);
+            running.store(false, Ordering::SeqCst);
+            closes
+        }
+    });
+    run_benchmark_full(
         config,
         None,
         create_formatter(OutputFormat::Quiet, ColorMode::Never),
-        Arc::new(AtomicBool::new(true)),
-    );
-    // Shown when the test fails. A run that never started its workers also
-    // reports no closes.
-    if let Err(e) = result {
-        eprintln!("the run returned: {e}");
-    }
-    // The connections open when the run ends are closed by the shutdown,
-    // whatever their requests' age, after every timeout close: drop the last
-    // `CONNECTIONS` FINs. If a connection was in its reconnect sleep at the
-    // end, this drops a timeout close instead, which costs one sample.
-    let mut closes = closes.lock().unwrap().clone();
-    closes.sort_by_key(|&(_, eof)| eof);
-    closes.truncate(closes.len().saturating_sub(CONNECTIONS));
-    let mut closes: Vec<Duration> = closes.into_iter().map(|(d, _)| d).collect();
-    closes.sort();
-    closes
+        running,
+    )
+    .expect("the run should end when the collector stops it");
+    collector.join().unwrap()
 }
 
 /// The connections closed at the deadline: none before it, and the median
 /// before the reconnect sleep would have added 100 ms.
-pub fn assert_closed_at_the_deadline(closes: &[Duration]) {
-    // About 2 s at one timeout and one reconnect per 200 ms per connection.
+pub fn assert_closed_at_the_deadline(closes: &Closes) {
+    let Closes {
+        times: closes,
+        without_sample,
+    } = closes;
     assert!(
-        closes.len() >= 6,
-        "only {} connections timed out: {closes:?}",
+        closes.len() == SAMPLES,
+        "only {} of {SAMPLES} closes recorded in {TIME_LIMIT:?}, and {without_sample} connections \
+         ended before an unanswered request: {closes:?}",
         closes.len()
     );
     // The server stamps a request when it reads it, after the client stamped
