@@ -10,7 +10,7 @@
 mod common;
 
 use cachecannon::metrics::{BACKFILL_SET_COUNT, TRACE_ROWS, TRACE_ROWS_FAILED, TRACE_ROWS_SKIPPED};
-use cachecannon::{ColorMode, Config, OutputFormat, create_formatter, run_benchmark_full};
+use cachecannon::{Config, OutputFormatter, Results, Sample, run_benchmark_full};
 use cachetrace::{TraceEntry, TraceWriter};
 use common::kv::isolated;
 use std::collections::HashMap;
@@ -211,8 +211,28 @@ fn write_trace(name: &str, rows: &[TraceEntry]) -> PathBuf {
 /// the run took. `duration` is long: the run must end because the trace did.
 fn run(addr: SocketAddr, trace: &Path, connections: usize, extra: &str) -> Duration {
     let start = Instant::now();
-    try_run(addr, trace, 1, connections, 1, extra).unwrap();
+    try_run(addr, trace, 1, connections, 1, extra, Duration::ZERO).unwrap();
     start.elapsed()
+}
+
+struct CaptureDropped {
+    dropped: Arc<Mutex<Option<u64>>>,
+    warmup_pause: Duration,
+}
+
+impl OutputFormatter for CaptureDropped {
+    fn print_config(&self, _: &Config) {}
+    fn print_warmup(&self, _: Duration) {
+        if !self.warmup_pause.is_zero() {
+            std::thread::sleep(self.warmup_pause);
+        }
+    }
+    fn print_running(&self, _: Duration) {}
+    fn print_header(&self) {}
+    fn print_sample(&self, _: &Sample) {}
+    fn print_results(&self, results: &Results) {
+        *self.dropped.lock().unwrap() = Some(results.requests_dropped);
+    }
 }
 
 fn try_run(
@@ -222,7 +242,8 @@ fn try_run(
     connections: usize,
     pipeline: usize,
     extra: &str,
-) -> Result<(), String> {
+    warmup_pause: Duration,
+) -> Result<Option<u64>, String> {
     let toml = format!(
         r#"
         [general]
@@ -257,13 +278,18 @@ fn try_run(
     std::fs::write(&path, toml).unwrap();
     let config = Config::load(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
+    let dropped = Arc::new(Mutex::new(None));
     run_benchmark_full(
         config,
         None,
-        create_formatter(OutputFormat::Quiet, ColorMode::Never),
+        Box::new(CaptureDropped {
+            dropped: Arc::clone(&dropped),
+            warmup_pause,
+        }),
         Arc::new(AtomicBool::new(true)),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(*dropped.lock().unwrap())
 }
 
 fn key(id: u64) -> String {
@@ -360,9 +386,13 @@ fn hot_key_gets_spread_over_connections() {
     });
 }
 
-/// `rate_limit` paces rows: 100 rows at 200 per second arrive over about half
-/// a second (390 ms measured, the limiter's starting allowance included),
-/// where unpaced they arrive within a few milliseconds (7 ms measured).
+/// `rate_limit` paces rows from the start: 100 rows at 200 per second arrive
+/// over about 495 ms, where unpaced they arrive within a few milliseconds, and
+/// the pre-start limiter restart does not count as dropped requests. A 450 ms
+/// pause in `print_warmup` reproduces a scheduling delay between the
+/// zero-length warmup transition and `Running`: if the limiter is restarted at
+/// warmup instead of right before replay starts, about 110 tokens accrue before
+/// the first row and all 100 rows burst well under 250 ms.
 #[test]
 fn rate_limit_paces_rows() {
     isolated("rate_limit_paces_rows", || {
@@ -370,7 +400,17 @@ fn rate_limit_paces_rows() {
         let server = Server::new(Duration::ZERO);
         let addr = server.spawn();
         let trace = write_trace("rate", &rows);
-        run(addr, &trace, 1, "rate_limit = 200");
+        let dropped = try_run(
+            addr,
+            &trace,
+            1,
+            1,
+            1,
+            "rate_limit = 200",
+            Duration::from_millis(450),
+        )
+        .unwrap()
+        .expect("results were printed");
         std::fs::remove_file(&trace).unwrap();
 
         let cmds = server.workload();
@@ -381,6 +421,10 @@ fn rate_limit_paces_rows() {
             "100 rows at 200/s arrived over {span:?}"
         );
         assert!(span < Duration::from_secs(5), "arrived over {span:?}");
+        assert_eq!(
+            dropped, 0,
+            "pre-start limiter restart counted {dropped} dropped requests"
+        );
     });
 }
 
@@ -396,7 +440,7 @@ fn failed_connections_account_for_every_row() {
         let addr = server.spawn();
         let trace = write_trace("drops", &rows);
         let start = Instant::now();
-        try_run(addr, &trace, 2, 4, 16, "").unwrap();
+        try_run(addr, &trace, 2, 4, 16, "", Duration::ZERO).unwrap();
         std::fs::remove_file(&trace).unwrap();
         let (done, failed) = (TRACE_ROWS.value(), TRACE_ROWS_FAILED.value());
         assert!(
@@ -420,7 +464,7 @@ fn every_row_skipped_fails_the_run() {
         let server = Server::new(Duration::ZERO);
         let addr = server.spawn();
         let trace = write_trace("skipped", &rows);
-        let err = try_run(addr, &trace, 1, 1, 1, "").unwrap_err();
+        let err = try_run(addr, &trace, 1, 1, 1, "", Duration::ZERO).unwrap_err();
         std::fs::remove_file(&trace).unwrap();
         assert!(err.contains("every row of the trace was skipped"), "{err}");
         assert!(server.workload().is_empty());

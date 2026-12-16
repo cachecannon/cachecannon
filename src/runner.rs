@@ -557,7 +557,14 @@ pub fn run_benchmark_full(
                     {
                         t.start();
                     }
-                    if let Some(ref rl) = ratelimiter {
+                    // When trace_replay waits for Running (zero warmup), no
+                    // worker takes tokens until `t.start()` runs there, so the
+                    // limiter is restarted right before `t.start()` instead of
+                    // accruing tokens across the loop sleep before Running.
+                    let trace_waits_for_running = trace_replay.is_some() && warmup.is_zero();
+                    if let Some(ref rl) = ratelimiter
+                        && !trace_waits_for_running
+                    {
                         rl.restart();
                     }
                     shared.set_phase(Phase::Warmup);
@@ -805,6 +812,15 @@ pub fn run_benchmark_full(
                 kv.start_at(Instant::now());
             }
             if let Some(ref t) = trace_replay {
+                // Restart the limiter while `!t.started()` (no connection can
+                // take tokens yet), and re-baseline `requests_dropped` after
+                // the restart discards pre-run accrual.
+                if !t.started()
+                    && let Some(ref rl) = ratelimiter
+                {
+                    rl.restart();
+                    baseline_requests_dropped = rl.dropped();
+                }
                 t.start();
             }
 

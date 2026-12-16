@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `[workload.trace_replay]` with `rate_limit` and `warmup = "0s"` opened with an unpaced burst of
+  at least 100 ms of `rate_limit` (up to one second under scheduling delay), because the rate
+  limiter was restarted at the zero-length warmup phase while replay waited for the runner's next
+  100 ms tick before starting. The limiter is now restarted right before replay starts, and its
+  discarded pre-start accrual is excluded from the final `requests_dropped` count. v0.1.0 and
+  v0.1.1 have this bug.
 - A plain `protocol = "dma"` workload now counts disconnects and backs off before reconnecting.
   Previously a server close, a request timeout or a failed transfer left every disconnect counter at
   0, and the task reconnected immediately. A server close now counts as `disconnects_eof`, a request
