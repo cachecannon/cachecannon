@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   content type. The scripts in every release from v0.0.1 through v0.1.1 have this bug.
 - The release workflow no longer has its "Invalidate CloudFront caches" step. No distribution IDs
   were set in the v0.1.1 run, so it invalidated nothing.
+- CI: `Test (ubuntu-latest)` failed intermittently with `io_uring_setup(2): Cannot allocate memory`.
+  Kernels without 68477e4c562e return that when no contiguous 4 MiB block is free for a ring. The
+  job now builds the tests, drops the file cache and compacts memory before it runs them.
 
 ## [0.1.1] - 2026-12-14
 
