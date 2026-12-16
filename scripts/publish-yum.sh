@@ -18,7 +18,9 @@ mkdir -p "$REPO_DIR/x86_64/Packages"
 mkdir -p "$REPO_DIR/aarch64/Packages"
 
 echo "=== Syncing existing packages from S3 ==="
-aws s3 sync "s3://$S3_BUCKET/" "$REPO_DIR/" --quiet || true
+# A failed download must stop the script: the upload below passes --delete, which
+# removes from the bucket whatever is missing from the local copy.
+aws s3 sync "s3://$S3_BUCKET/" "$REPO_DIR/" --only-show-errors
 
 echo "=== Copying new .rpm packages ==="
 for rpm in rpms/*.rpm; do

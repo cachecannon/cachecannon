@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The release's APT and YUM publish scripts ignored a failed download of the existing packages
+  from S3, then built the index from the partial copy and uploaded it with `--delete`, which
+  would remove the packages that were not downloaded from the repository. A failed download now
+  stops the script before the upload. The scripts in every release from v0.0.1 through v0.1.1
+  have this bug.
+
 ## [0.1.1] - 2026-12-14
 
 ### Fixed
