@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `Cargo.toml` declares `rust-version = "1.89"`, the version the README already states, so cargo
+  refuses an older toolchain up front with a message naming the required one. CI checks the default
+  build and `--features dma` on Rust 1.89.0, and now builds, lints and tests `--features dma` on
+  Linux.
+
 ### Fixed
 - `[workload.trace_replay]` with `rate_limit` and `warmup = "0s"` opened with an unpaced burst of
   at least 100 ms of `rate_limit` (up to one second under scheduling delay), because the rate
