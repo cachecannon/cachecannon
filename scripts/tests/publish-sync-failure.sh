@@ -1,6 +1,7 @@
 #!/bin/bash
-# Test how publish-apt.sh and publish-yum.sh handle the download from S3, using
-# stubs for aws and the packaging tools. Needs no AWS account or network.
+# Test how publish-apt.sh and publish-yum.sh handle the download from S3, and the
+# headers on the objects they rewrite in place, using stubs for aws and the
+# packaging tools. Needs no AWS account or network.
 #
 # Usage: scripts/tests/publish-sync-failure.sh [directory holding the publish scripts]
 set -euo pipefail
@@ -18,7 +19,7 @@ cat > "$WORK/bin/aws" << 'STUB'
 case "$1 $2 $3" in
     "s3 sync s3://"*) echo download >> "$AWS_LOG"; exit "$DOWNLOAD_STATUS" ;;
     "s3 sync "*) echo upload >> "$AWS_LOG" ;;
-    "s3 cp "*) echo cp >> "$AWS_LOG" ;;
+    "s3 cp "*) echo "$*" >> "$AWS_LOG" ;;
     *) echo "unexpected: $*" >> "$AWS_LOG"; exit 99 ;;
 esac
 STUB
@@ -63,11 +64,24 @@ run_case() {
     if [ "$ok" = no ]; then sed 's/^/    /' "$WORK/output"; fi
 }
 
+# A copy with --metadata-directive REPLACE drops the headers it does not pass,
+# and CloudFront then keeps the object for its default TTL. Checks the copies
+# logged by the last run_case, and fails if there are none.
+check_replace_copies() {
+    local script=$1 copies bad result=PASS
+    copies=$(grep -e '^s3 cp .*--metadata-directive REPLACE' "$WORK/aws.log" || true)
+    bad=$(grep -v -e ' --cache-control max-age=300\( \|$\)' <<< "$copies" || true)
+    if [ -z "$copies" ] || [ -n "$bad" ]; then result=FAIL; failures=$((failures + 1)); fi
+    echo "$result $script: every REPLACE copy passes --cache-control max-age=300"
+    if [ -n "$bad" ]; then printf '%s\n' "$bad" | sed 's/^/    /'; fi
+}
+
 for script in publish-apt.sh publish-yum.sh; do
     # aws s3 sync exits 1 when a transfer fails and 2 when it skips a file.
     run_case "$script" 1 stops
     run_case "$script" 2 stops
     run_case "$script" 0 uploads
+    check_replace_copies "$script"
 done
 
 [ "$failures" -eq 0 ]
