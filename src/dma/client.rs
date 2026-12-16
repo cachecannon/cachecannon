@@ -5,6 +5,8 @@
 //! On `efa-direct` the client is a passive target. The transfer needs no local completion
 //! queue and no progress polling. The completion arrives via RESP response.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::dma::command::{self, DmaCommand, DmaGetOptions, DmaSetOptions, TransferReply};
 use crate::dma::{
     Advertisement, Dialect, DmaBuffer, DmaError, DmaFabric, RegionWindow, TransferReceipt,
@@ -12,6 +14,21 @@ use crate::dma::{
 use resp_proto::{Request, Value};
 
 use ringline_redis::Client;
+
+/// Process-wide cap on receive-buffer registrations (`usize::MAX` = unlimited).
+/// Used by integration tests to simulate `RLIMIT_MEMLOCK` exhaustion on
+/// providers that do not pin memory.
+static RECEIVE_BUFFER_REGISTRATION_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Receive-buffer registrations attempted in this process.
+static RECEIVE_BUFFER_REGISTRATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Allow at most `limit` receive-buffer registrations in this process, failing
+/// subsequent [`DmaClient::register_buffer`] calls with a fabric error.
+#[doc(hidden)]
+pub fn set_receive_buffer_registration_limit(limit: usize) {
+    RECEIVE_BUFFER_REGISTRATION_LIMIT.store(limit, Ordering::Relaxed);
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -25,7 +42,9 @@ pub(crate) enum Error {
 pub(crate) struct DmaClient {
     client: Client,
     fabric: DmaFabric,
-    buffer: DmaBuffer,
+    /// Receive buffer for `GET` transfers; `None` on connections that only send
+    /// control-channel commands (such as `kv_replay` lookup connections).
+    buffer: Option<DmaBuffer>,
     dialect: Dialect,
     checksum: bool,
 }
@@ -36,22 +55,57 @@ impl DmaClient {
     /// Under [`Dialect::LargeObj`] the hello binds this fabric's address to the connection, and a
     /// second hello is refused.
     pub(crate) async fn connect(
-        mut client: Client,
+        client: Client,
         fabric: DmaFabric,
         capacity: usize,
+        dialect: Dialect,
+    ) -> Result<Self, Error> {
+        let mut dma = Self::connect_without_buffer(client, fabric, dialect).await?;
+        dma.register_buffer(capacity)?;
+        Ok(dma)
+    }
+
+    /// Hello and insert every server address without registering a receive buffer.
+    ///
+    /// Call [`Self::register_buffer`] before issuing [`Self::get`]; connections that only use
+    /// [`Self::control`] (such as `kv_replay` lookup connections) skip the registration.
+    pub(crate) async fn connect_without_buffer(
+        mut client: Client,
+        fabric: DmaFabric,
         dialect: Dialect,
     ) -> Result<Self, Error> {
         for address in hello(&mut client, dialect, fabric.local_address()).await? {
             fabric.insert_peer(&address).map_err(Error::Dma)?;
         }
-        let buffer = fabric.register(vec![0u8; capacity]).map_err(Error::Dma)?;
         Ok(Self {
             client,
             fabric,
-            buffer,
+            buffer: None,
             dialect,
             checksum: false,
         })
+    }
+
+    /// Register a `capacity`-byte receive buffer for [`Self::get`].
+    pub(crate) fn register_buffer(&mut self, capacity: usize) -> Result<(), Error> {
+        if RECEIVE_BUFFER_REGISTRATIONS.fetch_add(1, Ordering::Relaxed)
+            >= RECEIVE_BUFFER_REGISTRATION_LIMIT.load(Ordering::Relaxed)
+        {
+            return Err(Error::Dma(DmaError::Fabric(
+                "fi_mr_reg: Cannot allocate memory".into(),
+            )));
+        }
+        let buffer = self
+            .fabric
+            .register(vec![0u8; capacity])
+            .map_err(Error::Dma)?;
+        self.buffer = Some(buffer);
+        Ok(())
+    }
+
+    /// Whether this connection has a registered receive buffer.
+    pub(crate) fn has_buffer(&self) -> bool {
+        self.buffer.is_some()
     }
 
     /// Verify the CRC-32c the server returns with a read, asking for one where it needs asking. Whether a
@@ -74,21 +128,29 @@ impl DmaClient {
         if self.checksum {
             options = options.with_checksum();
         }
-        let command = command::get(
-            self.dialect,
-            self.buffer.advertisement(),
-            key,
-            self.buffer.capacity(),
-            &options,
-        )?;
+        let (command, capacity) = {
+            let buffer = self.buffer.as_ref().ok_or_else(|| {
+                Error::Dma(DmaError::Configuration(
+                    "dma get requires a registered receive buffer".into(),
+                ))
+            })?;
+            let capacity = buffer.capacity();
+            let command = command::get(
+                self.dialect,
+                buffer.advertisement(),
+                key,
+                capacity,
+                &options,
+            )?;
+            (command, capacity)
+        };
         let receipt = self.transfer(&command).await?.receipt()?;
         if let Some(receipt) = receipt.as_ref() {
             // verify count from the server
-            if self.buffer.capacity() < receipt.bytes_written {
+            if capacity < receipt.bytes_written {
                 return Err(Error::Dma(DmaError::Integrity(format!(
-                    "server reports {} bytes into a {}-byte buffer",
+                    "server reports {} bytes into a {capacity}-byte buffer",
                     receipt.bytes_written,
-                    self.buffer.capacity()
                 ))));
             }
             self.verify(receipt)?;
@@ -114,6 +176,17 @@ impl DmaClient {
             checksum,
         )?;
         self.commit(&command, window.length()).await
+    }
+
+    /// The RESP control connection, for commands the module answers like any other key (`EXISTS`).
+    /// Nothing may be left in flight on it: the transfers share it and read replies in order.
+    pub(crate) fn control(&mut self) -> &mut Client {
+        &mut self.client
+    }
+
+    /// Whether the control connection is still open.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.client.is_alive()
     }
 
     /// Plain `DEL` on the control connection. Returns true if the key existed.
@@ -142,7 +215,7 @@ impl DmaClient {
         let (true, Some(expected)) = (self.checksum, receipt.checksum) else {
             return Ok(());
         };
-        let Some(landed) = self.buffer.as_host() else {
+        let Some(landed) = self.buffer.as_mut().and_then(DmaBuffer::as_host) else {
             return Ok(()); // a dmabuf region has no host mapping to hash
         };
         let found = crate::dma::checksum(&landed[..receipt.bytes_written]);

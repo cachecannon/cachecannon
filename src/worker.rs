@@ -995,7 +995,7 @@ pub(crate) struct TaskSharedState {
     /// Steady-state key-id distribution (see `BenchWorkerConfig::key_dist`).
     pub(crate) key_dist: Arc<KeyDist>,
     /// See `BenchWorkerConfig::kv_replay`.
-    kv_replay: Option<Arc<KvReplay>>,
+    pub(crate) kv_replay: Option<Arc<KvReplay>>,
     /// See `BenchWorkerConfig::trace_replay`.
     trace_replay: Option<Arc<TraceReplay>>,
 }
@@ -4894,7 +4894,7 @@ mod inflight_tests {
 // ── Utility functions ────────────────────────────────────────────────────
 
 /// Record disconnect reason metrics.
-fn record_disconnect_reason(reason: DisconnectReason) {
+pub(crate) fn record_disconnect_reason(reason: DisconnectReason) {
     match reason {
         DisconnectReason::Eof => metrics::DISCONNECTS_EOF.increment(),
         DisconnectReason::RecvError => metrics::DISCONNECTS_RECV_ERROR.increment(),

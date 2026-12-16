@@ -373,6 +373,28 @@ the replay starts at the beginning of recording and every request is recorded.
 The run ends when every trace request has finished, or after warmup +
 `duration`, whichever is first.
 
+### Over RDMA (`protocol = "dma"`)
+
+With `protocol = "dma"` (a `--features dma` build, `[dma]` settings as in
+`config/largeobj.toml`) the replay runs against a server with the Valkey
+large-object module, or vdma (`[dma] module = "vdma"`), over libfabric. Config
+load requires `client = "vllm"` with `load_connections` and/or
+`store_connections` and refuses `client = "lmcache"` (the default): the DMA
+client has one registered receive buffer per connection and runs one transfer at
+a time (`connection.pipeline_depth = 1` is required), so `client = "lmcache"`
+would run a request's GETs serially on one connection and overstate load times.
+With `client = "vllm"`, lookup connections send the same `EXISTS` pipeline on
+the DMA connection's RESP control channel and skip registering a receive buffer;
+each load- or store-priority connection runs one `BLOB.RDMA_GET` or
+`BLOB.RDMA_SET` (or `DMA.GET`/`DMA.SET`) at a time, reading into its registered
+buffer or writing from the registered value pool. `[dma] buffer_capacity`
+defaults to the largest object. Token counts, `get_nil` and the timing
+histograms mean what they mean over RESP; `bytes_rx` and `bytes_tx` count object
+bytes moved over the fabric. This path has not been run against the module yet;
+it is tested over libfabric's `tcp` provider against an in-process server that
+answers the module's control commands without moving bytes over the fabric.
+`docs/reference.md` "KV-Cache Replay Settings" has the details.
+
 ### Which LMCache connector this matches
 
 LMCache picks its remote connector from the URL scheme of `remote_url`. The
@@ -471,8 +493,8 @@ sends its own EXISTS.
 
   A handed-back request is counted as failed when it has used those up, or
   when none of its worker's connections is connected and a reconnect attempt
-  has failed (refused, a failed `HELLO 3` or precheck, or a new connection
-  closed before it ran anything). An open-loop request already claimed and
+  has failed (refused, a failed `HELLO 3`, DMA handshake or precheck, or a new
+  connection closed before it ran anything). An open-loop request already claimed and
   waiting for its start time is treated the same way once it is due.
   Without that it could keep the run going until `duration`.
 - Multiple endpoints and cluster mode: every key of a request must be on the
@@ -493,7 +515,10 @@ sends its own EXISTS.
   and store-priority connection on the worker. Queued tasks are failed, with
   their requests, when none of the worker's load- or store-priority
   connections is in its loop and a connect attempt has failed since they were
-  queued.
+  queued (including a failed DMA handshake under `protocol = "dma"`). Under
+  `protocol = "dma"`, a receive-buffer registration failure (for example because
+  `RLIMIT_MEMLOCK` is too low) is not retried as a connect failure: it ends the run with
+  an error instead.
 
 ## Prefill
 
