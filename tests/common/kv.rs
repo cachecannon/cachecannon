@@ -14,7 +14,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Wall time within which a replay that should end before `duration` (60 s
@@ -43,6 +43,38 @@ pub struct Op {
     pub key: Vec<u8>,
     pub conn: usize,
     pub at: Instant,
+}
+
+/// Upper bound on how long [`WaitBeforeExists`] holds an `EXISTS` reply so a
+/// missing store fails the test instead of hanging the server thread forever.
+const WAIT_BEFORE_EXISTS_BOUND: Duration = Duration::from_secs(5);
+
+/// Hold an `EXISTS` of `key` until the server has stored and replied to at
+/// least `sets` SETs (`SET`, `BLOB.TCP_SET`, or `BLOB.RDMA_SET`) and any
+/// `close_after_sets` triggered at or before that SET has shut down its
+/// connection.
+///
+/// Only triggers once `key` has already been seen by `EXISTS` at least `skip`
+/// times: [`Self::on_repeat`] (`skip = 1`) lets a cold first lookup proceed
+/// and holds the repeat lookup, while [`Self::on_first`] (`skip = 0`) holds
+/// the first lookup of a distinct later key.
+pub struct WaitBeforeExists {
+    pub key: Vec<u8>,
+    pub skip: usize,
+    pub sets: usize,
+}
+
+impl WaitBeforeExists {
+    /// Hold the first `EXISTS` of `key` until `sets` SETs have been replied to.
+    pub fn on_first(key: Vec<u8>, sets: usize) -> Self {
+        Self { key, skip: 0, sets }
+    }
+
+    /// Hold the second (and any subsequent) `EXISTS` of `key` until `sets`
+    /// SETs have been replied to.
+    pub fn on_repeat(key: Vec<u8>, sets: usize) -> Self {
+        Self { key, skip: 1, sets }
+    }
 }
 
 /// Server-side changes made at a set point, standing in for an eviction.
@@ -99,6 +131,9 @@ pub struct Hooks {
     /// With `rdma_address`: answer the first `BLOB.RDMA_GET` of this key with a
     /// receipt reporting one byte more than the advertised capacity.
     pub oversized_rdma_get: Option<Vec<u8>>,
+    /// Barriers holding an `EXISTS` until earlier async stores (and any
+    /// `close_after_sets` they trigger) have completed on the server.
+    pub wait_before_exists: Vec<WaitBeforeExists>,
 }
 
 #[derive(Default)]
@@ -106,6 +141,12 @@ struct State {
     store: HashMap<Vec<u8>, Vec<u8>>,
     log: Vec<Op>,
     sets: usize,
+    /// SETs whose reply has already been written to the socket.
+    sets_replied: usize,
+    /// Number of `EXISTS` commands received per key so far, for `wait_before_exists`.
+    exists_seen: HashMap<Vec<u8>, usize>,
+    /// `close_after_sets` hooks currently sleeping before closing their socket.
+    pending_closes: usize,
     hooks: Hooks,
     /// Every connection accepted, for `close_all_after_sets`.
     streams: Vec<TcpStream>,
@@ -117,23 +158,29 @@ struct State {
     accepted: usize,
 }
 
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
 /// A RESP2 server holding every SET in memory. Answers PING, EXISTS (one
 /// key), GET, SET and DEL.
 #[derive(Clone, Default)]
 pub struct Server {
-    state: Arc<Mutex<State>>,
+    shared: Arc<Shared>,
 }
 
 impl Server {
     pub fn with_hooks(hooks: Hooks) -> Self {
         let s = Self::default();
-        s.state.lock().unwrap().hooks = hooks;
+        s.shared.state.lock().unwrap().hooks = hooks;
         s
     }
 
     /// Every command received so far, in order.
     pub fn log(&self) -> Vec<Op> {
-        self.state.lock().unwrap().log.clone()
+        self.shared.state.lock().unwrap().log.clone()
     }
 
     /// Keys of the SETs received, in order.
@@ -152,43 +199,61 @@ impl Server {
 
     /// Length of the value stored at `key`.
     pub fn value_len(&self, key: &[u8]) -> Option<usize> {
-        self.state.lock().unwrap().store.get(key).map(Vec::len)
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .get(key)
+            .map(Vec::len)
     }
 
     pub fn spawn(&self) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = Arc::clone(&self.state);
+        let shared = Arc::clone(&self.shared);
         // Non-blocking, so the listener can be closed to refuse reconnects.
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
             loop {
-                if state.lock().unwrap().refusing {
+                if shared.state.lock().unwrap().refusing {
                     return;
                 }
                 match listener.accept() {
                     Ok((stream, _)) => {
                         stream.set_nonblocking(false).unwrap();
-                        if state.lock().unwrap().dropping_new {
+                        if shared.state.lock().unwrap().dropping_new {
                             let _ = stream.shutdown(std::net::Shutdown::Both);
                             continue;
                         }
                         let conn = {
-                            let mut st = state.lock().unwrap();
+                            let mut st = shared.state.lock().unwrap();
                             if st.hooks.close_all_after_sets.is_some() {
                                 st.streams.push(stream.try_clone().unwrap());
                             }
                             st.accepted += 1;
                             st.accepted - 1
                         };
-                        let state = Arc::clone(&state);
-                        std::thread::spawn(move || serve(stream, conn, state));
+                        let shared = Arc::clone(&shared);
+                        std::thread::spawn(move || serve(stream, conn, shared));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(1)),
                 }
             }
         });
         addr
+    }
+}
+
+/// Decrements `State::pending_closes` and wakes any waiting `EXISTS` when a
+/// `close_after_sets` handler finishes (or exits early on write failure).
+struct PendingClose<'a>(&'a Shared);
+
+impl Drop for PendingClose<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_closes -= 1;
+        self.0.changed.notify_all();
     }
 }
 
@@ -202,7 +267,7 @@ fn read_line(reader: &mut impl BufRead) -> Option<Vec<u8>> {
     Some(line)
 }
 
-fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
+fn serve(stream: TcpStream, conn: usize, shared: Arc<Shared>) {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     let mut rdma_hello_done = false;
@@ -224,8 +289,35 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
         let key = args.get(1).cloned().unwrap_or_default();
         let mut delay = None;
         let mut close = None;
+        let mut is_set = false;
+        let mut pending_close = None;
         let reply: Vec<u8> = {
-            let mut st = state.lock().unwrap();
+            let mut st = shared.state.lock().unwrap();
+            if cmd == "EXISTS" {
+                let prior = *st.exists_seen.get(&key).unwrap_or(&0);
+                *st.exists_seen.entry(key.clone()).or_insert(0) += 1;
+                let need_sets = st
+                    .hooks
+                    .wait_before_exists
+                    .iter()
+                    .filter(|w| w.key == key && prior >= w.skip)
+                    .map(|w| w.sets)
+                    .max();
+                if let Some(need) = need_sets {
+                    let deadline = Instant::now() + WAIT_BEFORE_EXISTS_BOUND;
+                    while st.sets_replied < need || st.pending_closes > 0 {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (guard, timeout) = shared.changed.wait_timeout(st, remaining).unwrap();
+                        st = guard;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                }
+            }
             st.log.push(Op {
                 cmd: cmd.clone(),
                 key: key.clone(),
@@ -367,8 +459,11 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
                     };
                     st.store.insert(key, value);
                     st.sets += 1;
+                    is_set = true;
                     if st.hooks.close_after_sets.is_some_and(|(n, _)| n == st.sets) {
                         close = st.hooks.close_after_sets.take().map(|(_, d)| d);
+                        st.pending_closes += 1;
+                        pending_close = Some(PendingClose(&shared));
                     }
                     if st
                         .hooks
@@ -380,14 +475,14 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
                         let drop_new = st.hooks.drop_new_after_close_all;
                         let all: Vec<TcpStream> =
                             st.streams.iter().map(|s| s.try_clone().unwrap()).collect();
-                        let state = Arc::clone(&state);
+                        let shared = Arc::clone(&shared);
                         std::thread::spawn(move || {
                             std::thread::sleep(after);
                             if refuse {
-                                state.lock().unwrap().refusing = true;
+                                shared.state.lock().unwrap().refusing = true;
                             }
                             if drop_new {
-                                state.lock().unwrap().dropping_new = true;
+                                shared.state.lock().unwrap().dropping_new = true;
                             }
                             for s in all {
                                 let _ = s.shutdown(std::net::Shutdown::Both);
@@ -416,10 +511,17 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
         if writer.write_all(&reply).is_err() {
             return;
         }
+        if is_set {
+            let mut st = shared.state.lock().unwrap();
+            st.sets_replied += 1;
+            if close.is_none() {
+                shared.changed.notify_all();
+            }
+        }
         if let Some(after) = close {
             std::thread::sleep(after);
             {
-                let mut st = state.lock().unwrap();
+                let mut st = shared.state.lock().unwrap();
                 if st.hooks.refuse_after_close {
                     st.refusing = true;
                 }
@@ -430,6 +532,10 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
             // Shut down rather than only drop: another handle to the socket
             // (kept for `close_all_after_sets`) would keep it open.
             let _ = writer.shutdown(std::net::Shutdown::Both);
+            // Let the client's event loop observe the FIN before a waiting
+            // EXISTS unblocks and queues a task onto this connection.
+            std::thread::sleep(Duration::from_millis(20));
+            drop(pending_close);
             return;
         }
     }
