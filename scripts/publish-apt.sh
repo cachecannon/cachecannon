@@ -26,7 +26,9 @@ for arch in $ARCHITECTURES; do
 done
 
 echo "=== Syncing existing pool from S3 ==="
-aws s3 sync "s3://$S3_BUCKET/pool/" "$REPO_DIR/pool/" --quiet || true
+# A failed download must stop the script: the upload below passes --delete, which
+# removes from the bucket whatever is missing from the local copy.
+aws s3 sync "s3://$S3_BUCKET/pool/" "$REPO_DIR/pool/" --only-show-errors
 
 echo "=== Copying new .deb packages ==="
 for deb in debs/*.deb; do
