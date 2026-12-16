@@ -393,6 +393,8 @@ histograms mean what they mean over RESP; `bytes_rx` and `bytes_tx` count object
 bytes moved over the fabric. This path has not been run against the module yet;
 it is tested over libfabric's `tcp` provider against an in-process server that
 answers the module's control commands without moving bytes over the fabric.
+(`EXISTS` reporting 1 for a key written by `BLOB.TCP_SET` was verified over TCP
+against the real module; `BLOB.RDMA_SET` over EFA has not.)
 `docs/reference.md` "KV-Cache Replay Settings" has the details.
 
 ### Which LMCache connector this matches

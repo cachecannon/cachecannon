@@ -5,7 +5,7 @@
 #
 # The server side:
 #
-#   valkey-server --loadmodule libvalkey_largeobj.so fabric-provider EfaDirect
+#   valkey-server --loadmodule libvalkey_large_object.so fabric-provider EfaDirect
 #
 # with `fabric-provider Emulated` for a host without EFA, which pairs with `provider = "tcp"` here.
 # Needs libfabric on the load host (on EFA instances: /opt/amazon/efa/lib64, plus its pkgconfig
