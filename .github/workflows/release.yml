@@ -344,18 +344,6 @@ jobs:
         run: |
           chmod +x scripts/publish-yum.sh
           ./scripts/publish-yum.sh
-      - name: Invalidate CloudFront caches
-        run: |
-          if [ -n "${{ secrets.CLOUDFRONT_DISTRIBUTION_ID_APT }}" ]; then
-            aws cloudfront create-invalidation \
-              --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID_APT }} \
-              --paths "/*"
-          fi
-          if [ -n "${{ secrets.CLOUDFRONT_DISTRIBUTION_ID_YUM }}" ]; then
-            aws cloudfront create-invalidation \
-              --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID_YUM }} \
-              --paths "/*"
-          fi
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

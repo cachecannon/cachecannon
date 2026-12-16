@@ -38,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   would remove the packages that were not downloaded from the repository. A failed download now
   stops the script before the upload. The scripts in every release from v0.0.1 through v0.1.1
   have this bug.
+- After a publish, the package CDN could keep serving the previous APT `dists/stable/Release` for
+  much longer than 5 minutes, next to the new `Release.gpg`, so a client that fell back from
+  `InRelease` to those two files got a signature that did not match. The publish scripts dropped
+  the `max-age=300` header from `Release` and from both public key files when setting their
+  content type. The scripts in every release from v0.0.1 through v0.1.1 have this bug.
+- The release workflow no longer has its "Invalidate CloudFront caches" step. No distribution IDs
+  were set in the v0.1.1 run, so it invalidated nothing.
 
 ### Security
 - serde_json is updated from 1.0.150 to 1.0.157 for RUSTSEC-2026-0650 (stack overflow parsing a
