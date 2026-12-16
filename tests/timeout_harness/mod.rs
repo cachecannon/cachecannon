@@ -145,12 +145,17 @@ pub fn closes(answered: usize, reply_delay: Duration) -> Vec<Duration> {
     std::fs::remove_file(&path).unwrap();
     // Every connection ends in a timeout; the outcome of the run is not what is
     // tested.
-    let _ = run_benchmark_full(
+    let result = run_benchmark_full(
         config,
         None,
         create_formatter(OutputFormat::Quiet, ColorMode::Never),
         Arc::new(AtomicBool::new(true)),
     );
+    // Shown when the test fails. A run that never started its workers also
+    // reports no closes.
+    if let Err(e) = result {
+        eprintln!("the run returned: {e}");
+    }
     // The connections open when the run ends are closed by the shutdown,
     // whatever their requests' age, after every timeout close: drop the last
     // `CONNECTIONS` FINs. If a connection was in its reconnect sleep at the
