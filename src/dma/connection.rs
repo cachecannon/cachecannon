@@ -301,10 +301,8 @@ pub(crate) async fn dma_connection_task(
         metrics::CONNECTIONS_ACTIVE.decrement();
         if let Err(reason) = reason {
             tracing::debug!(worker = worker_id, %endpoint, "disconnected: {reason:?}");
-            if state.task_state.kv_replay.is_some() {
-                record_disconnect_reason(reason);
-                ringline::sleep(Duration::from_millis(100)).await;
-            }
+            record_disconnect_reason(reason);
+            ringline::sleep(Duration::from_millis(100)).await;
         }
     }
 }
