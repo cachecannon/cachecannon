@@ -1255,3 +1255,160 @@ fn kv_replay_vllm_client_get_on_a_failed_connection_fails_its_request() {
         },
     );
 }
+
+/// Open a `tcp` fabric endpoint on this process so `DmaClient` can insert a
+/// valid server address into its address vector.
+#[cfg(feature = "dma")]
+fn rdma_address() -> (cachecannon::dma::DmaFabric, String) {
+    use cachecannon::dma::{DmaFabric, FabricConfig, Provider, encode_hex};
+    let fabric = DmaFabric::open(&FabricConfig::new(Provider::Tcp)).unwrap();
+    let address = encode_hex(fabric.local_address());
+    (fabric, address)
+}
+
+/// A key of the plain `[workload.commands]` keyspace: right-aligned lowercase
+/// hex of its id, padded to the 16-byte default key length.
+#[cfg(feature = "dma")]
+fn dma_key(id: u64) -> Vec<u8> {
+    format!("{id:016x}").into_bytes()
+}
+
+/// Run a plain `protocol = "dma"` workload — `[workload.commands]` over the
+/// large-object module's `BLOB.RDMA_*` commands, with no
+/// `[workload.kv_replay]` — against `server` for `duration` on
+/// `connections` connections, four keys, 64-byte values. `conn_toml` is
+/// appended to `[connection]`. The assertions read the run's process-global
+/// metrics.
+#[cfg(feature = "dma")]
+fn run_dma_workload(server: &Server, duration: &str, connections: usize, conn_toml: &str) {
+    let addr = server.spawn();
+    let config = common::kv::load_config(&format!(
+        r#"
+        [general]
+        duration = "{duration}"
+        warmup = "0s"
+        threads = 1
+
+        [target]
+        endpoints = ["{addr}"]
+        protocol = "dma"
+
+        [connection]
+        connections = {connections}
+        pipeline_depth = 1
+        {conn_toml}
+
+        [workload]
+        prefill = false
+
+        [workload.keyspace]
+        count = 4
+
+        [workload.values]
+        length = 64
+
+        [workload.commands]
+        get = 50
+        set = 50
+
+        [admin]
+        format = "quiet"
+
+        [dma]
+        module = "largeobj"
+        provider = "tcp"
+        "#
+    ));
+    run_benchmark_full(
+        config,
+        None,
+        create_formatter(OutputFormat::Quiet, ColorMode::Never),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .unwrap();
+}
+
+/// The plain `protocol = "dma"` workload counts a server close as a disconnect
+/// instead of dropping it: `dma_connection_task` records the reason and backs
+/// off before reconnecting, as the RESP path does.
+#[cfg(feature = "dma")]
+#[test]
+fn dma_workload_server_close_counts_a_disconnect() {
+    common::kv::isolated("dma_workload_server_close_counts_a_disconnect", || {
+        let (_fabric, address) = rdma_address();
+        let server = Server::with_hooks(Hooks {
+            rdma_address: Some(address),
+            // Shut the connection down once, after its first SET, as a server
+            // closing an idle connection does.
+            close_after_sets: Some((1, Duration::ZERO)),
+            ..Default::default()
+        });
+        run_dma_workload(&server, "2s", 1, "");
+
+        assert_eq!(metrics::DISCONNECTS_EOF.value(), 1);
+        assert_eq!(metrics::DISCONNECTS_RECV_ERROR.value(), 0);
+        assert_eq!(metrics::DISCONNECTS_TIMEOUT.value(), 0);
+        assert_eq!(metrics::CONNECTIONS_FAILED.value(), 0);
+        // It reconnected and kept working afterwards.
+        assert!(
+            server.ops("BLOB.RDMA_HELLO").len() >= 2,
+            "no reconnect after the close: {:?}",
+            server.log()
+        );
+    });
+}
+
+/// A server close while a request is in flight counts as `disconnects_eof` too:
+/// the failed transfer's `ConnectionClosed` is told apart from other failures.
+#[cfg(feature = "dma")]
+#[test]
+fn dma_workload_close_in_flight_counts_eof() {
+    common::kv::isolated("dma_workload_close_in_flight_counts_eof", || {
+        let (_fabric, address) = rdma_address();
+        let server = Server::with_hooks(Hooks {
+            rdma_address: Some(address),
+            // Close without replying to the first GET of this key.
+            close_on_get: Some(dma_key(0)),
+            ..Default::default()
+        });
+        run_dma_workload(&server, "2s", 1, "");
+
+        assert_eq!(metrics::DISCONNECTS_EOF.value(), 1);
+        assert_eq!(metrics::DISCONNECTS_RECV_ERROR.value(), 0);
+        assert_eq!(metrics::DISCONNECTS_TIMEOUT.value(), 0);
+        assert!(
+            server.ops("BLOB.RDMA_HELLO").len() >= 2,
+            "no reconnect after the close: {:?}",
+            server.log()
+        );
+    });
+}
+
+/// The plain `protocol = "dma"` workload counts a request that outlives
+/// `connection.request_timeout` as `disconnects_timeout`, as the RESP path
+/// does, and reconnects.
+#[cfg(feature = "dma")]
+#[test]
+fn dma_workload_request_timeout_counts_a_timeout() {
+    common::kv::isolated("dma_workload_request_timeout_counts_a_timeout", || {
+        let (_fabric, address) = rdma_address();
+        let server = Server::with_hooks(Hooks {
+            rdma_address: Some(address),
+            // Hold the reply to the first GET of this key well past the
+            // 250 ms `request_timeout` the run is configured with.
+            delay_get: Some((dma_key(0), Duration::from_secs(5))),
+            ..Default::default()
+        });
+        run_dma_workload(&server, "2s", 1, "request_timeout = \"250ms\"");
+
+        assert_eq!(metrics::DISCONNECTS_TIMEOUT.value(), 1);
+        assert_eq!(metrics::DISCONNECTS_RECV_ERROR.value(), 0);
+        assert_eq!(metrics::DISCONNECTS_EOF.value(), 0);
+        // It reconnected and kept working afterwards.
+        assert!(
+            server.ops("BLOB.RDMA_HELLO").len() >= 2,
+            "no reconnect after the timeout: {:?}",
+            server.log()
+        );
+    });
+}

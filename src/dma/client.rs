@@ -116,6 +116,11 @@ impl DmaClient {
         self.commit(&command, window.length()).await
     }
 
+    /// Whether the control connection is still open.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.client.is_alive()
+    }
+
     /// Plain `DEL` on the control connection. Returns true if the key existed.
     pub(crate) async fn delete(&mut self, key: &[u8]) -> Result<bool, Error> {
         Ok(self.client.del(key).await? == 1)
