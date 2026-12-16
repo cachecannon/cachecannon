@@ -3,6 +3,7 @@ name = "cachecannon"
 version = "0.2.0-alpha.0"
 authors = ["Brian Martin <brayniac@gmail.com>"]
 edition = "2024"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cachecannon/cachecannon"
 description = "High-performance cache protocol benchmark tool"
