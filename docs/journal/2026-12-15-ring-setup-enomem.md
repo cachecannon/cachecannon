@@ -12,7 +12,8 @@ message: 45782048941, 49380269685, 49381336766, 49412226972, 49429817202 and
 49515755612. Three more failed in tests that discarded the run's error, with
 "only 0 connections were attempted" (49481922290, 49493666296) or "only 0
 connections timed out" (45863249339). Those may have the same cause; the logs
-cannot show it. `Test (release)` had no such failure in the 27 of its runs whose
+cannot show it. Making ring setup fail on purpose (`ulimit -l 0`) produces both
+messages, and both tests now print the run's error. `Test (release)` had no such failure in the 27 of its runs whose
 logs were searched. Every searched log names the image `ubuntu-26.04`.
 
 ## Cause
@@ -64,15 +65,14 @@ tip of the stable branch, not in that release.
 The job builds the tests, then drops the file cache and compacts memory, then
 runs them. In a 16 GiB, 7.0 virtual machine running the suite on 4 CPUs:
 
-| State | Free blocks, in 2 MiB units | Suite |
+| State | Free blocks, in 2 MiB units (two rounds) | Suite |
 | --- | --- | --- |
-| after the build | 46 | |
-| cache filled, before the suite | 26 | |
-| after that suite | 85 | 338 passed |
-| cache filled, then dropped and compacted | 4594 | |
-| after that suite | 5194 | 338 passed |
+| cache filled, before the suite | 26, 145 | |
+| after that suite | 85, 144 | 338 passed, both |
+| cache filled, then dropped and compacted | 4594, 6887 | |
+| after that suite | 5194, 5920 | 338 passed, both |
 
-This is one run of each. The suite did not fail in either state, so the CI
+The suite did not fail in either state, so the CI
 failure itself was not reproduced, and the table shows only that the blocks a
 ring needs are plentiful for the whole suite after the reset. Filling the file
 cache, or leaving every other anonymous page free, did not produce `ENOMEM`
