@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Cargo.toml` declares `rust-version = "1.89"`, the version the README already states, so cargo
+  refuses an older toolchain up front with a message naming the required one. CI checks the default
+  build and `--features dma` on Rust 1.89.0, and now builds, lints and tests `--features dma` on
+  Linux.
 - `[workload.kv_replay]` runs with `protocol = "dma"` (a `--features dma` build) against the Valkey
   large-object module (`[dma] module = "largeobj"`, default) or vdma (`module = "vdma"`). Config
   load requires `client = "vllm"` with `load_connections` and/or `store_connections` and refuses

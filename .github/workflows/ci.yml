@@ -92,6 +92,49 @@ jobs:
           fi
           cargo test --all
 
+  # The `dma` feature needs libfabric, so the jobs above do not build it. The
+  # tests use libfabric's `tcp` provider and need no EFA hardware.
+  test-dma:
+    name: Test (dma)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libfabric-dev
+          pkg-config --modversion libfabric
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets --features dma -- -D warnings
+      # See the `test` job for the memlock limit and for why the build comes
+      # before dropping the cache and compacting memory.
+      - run: |
+          tests=(--locked --features dma --lib --test dma_fabric --test dma_linkage --test kv_replay)
+          cargo test "${tests[@]}" --no-run
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          sync
+          sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches && if [ -w /proc/sys/vm/compact_memory ]; then echo 1 > /proc/sys/vm/compact_memory; fi'
+          uname -r
+          cat /proc/buddyinfo
+          cargo test "${tests[@]}"
+
+  # The oldest toolchain `rust-version` in Cargo.toml and the README promise.
+  # Change all three together. The `search` feature is not checked.
+  msrv:
+    name: Check (Rust 1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libfabric-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-targets
+      - run: cargo check --locked --all-targets --features dma
+
   test-release:
     name: Test (release)
     runs-on: ubuntu-latest
