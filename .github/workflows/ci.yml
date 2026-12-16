@@ -102,11 +102,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: |
+      - id: libfabric
+        run: |
+          # Drop the unused Chrome apt source so a mid-publish index mismatch
+          # cannot fail `apt-get update`; see integration.yml (`valkey-tls`).
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
+                     /etc/apt/sources.list.d/google-chrome.sources
           sudo apt-get update
-          sudo apt-get install -y libfabric-dev libclang-dev
-          pkg-config --modversion libfabric
+          sudo apt-get install -y libfabric-dev libclang-dev pkg-config
+          version="$(pkg-config --modversion libfabric)"
+          echo "libfabric ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: libfabric-${{ steps.libfabric.outputs.version }}
       - run: cargo clippy --locked --all-targets --features dma -- -D warnings
       # See the `test` job for the memlock limit and for why the build comes
       # before dropping the cache and compacting memory.
@@ -128,10 +137,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89.0
-      - run: |
+      - id: libfabric
+        run: |
+          # Drop the unused Chrome apt source; see the note in `test-dma`.
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
+                     /etc/apt/sources.list.d/google-chrome.sources
           sudo apt-get update
-          sudo apt-get install -y libfabric-dev libclang-dev
+          sudo apt-get install -y libfabric-dev libclang-dev pkg-config
+          version="$(pkg-config --modversion libfabric)"
+          echo "libfabric ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: libfabric-${{ steps.libfabric.outputs.version }}
       - run: cargo check --locked --all-targets
       - run: cargo check --locked --all-targets --features dma
 
