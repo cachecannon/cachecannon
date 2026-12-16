@@ -11,8 +11,8 @@ mod common;
 use cachecannon::metrics;
 use cachecannon::{ColorMode, OutputFormat, create_formatter, run_benchmark_full};
 use common::kv::{
-    CHUNK_TOKENS, Hooks, RUN_BOUND, Server, key, load_config, replay, replay_file, replay_on,
-    replay_with, request, temp_path, write_trace, write_unordered_trace,
+    CHUNK_TOKENS, Hooks, RUN_BOUND, Server, WaitBeforeExists, key, load_config, replay,
+    replay_file, replay_on, replay_with, request, temp_path, write_trace, write_unordered_trace,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -898,6 +898,7 @@ fn kv_replay_store_on_a_closed_store_connection_runs_after_it_reconnects() {
             let ct = CHUNK_TOKENS;
             let server = Server::with_hooks(Hooks {
                 close_after_sets: Some((1, Duration::from_millis(50))),
+                wait_before_exists: vec![WaitBeforeExists::on_first(key(2, 0), 1)],
                 ..Default::default()
             });
             let rows = replay_on(
@@ -928,6 +929,7 @@ fn kv_replay_store_fails_when_no_store_connection_reconnects() {
             let server = Server::with_hooks(Hooks {
                 close_after_sets: Some((1, Duration::from_millis(50))),
                 refuse_after_close: true,
+                wait_before_exists: vec![WaitBeforeExists::on_first(key(2, 0), 1)],
                 ..Default::default()
             });
             let started = std::time::Instant::now();
@@ -982,6 +984,7 @@ fn kv_replay_vllm_client_spreads_a_load_over_the_priority_connections() {
             let hold = Duration::from_millis(500);
             let server = Server::with_hooks(Hooks {
                 delay_get: Some((key(1, 0), hold)),
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 4)],
                 ..Default::default()
             });
             let rows = replay_on(
@@ -1027,6 +1030,7 @@ fn kv_replay_lmcache_client_pipelines_a_load_on_one_connection() {
             let hold = Duration::from_millis(500);
             let server = Server::with_hooks(Hooks {
                 delay_get: Some((key(1, 0), hold)),
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 4)],
                 ..Default::default()
             });
             let rows = replay_on(&server, &store_then_load(), "speedup = 1", 3);
@@ -1127,6 +1131,7 @@ fn kv_replay_vllm_client_task_on_a_closed_connection_runs_after_it_reconnects() 
             let ct = CHUNK_TOKENS;
             let server = Server::with_hooks(Hooks {
                 close_after_sets: Some((1, Duration::from_millis(50))),
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 1)],
                 ..Default::default()
             });
             let rows = replay_on(
@@ -1159,6 +1164,7 @@ fn kv_replay_vllm_client_tasks_fail_when_no_priority_connection_reconnects() {
             let server = Server::with_hooks(Hooks {
                 close_after_sets: Some((1, Duration::from_millis(50))),
                 refuse_after_close: true,
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 1)],
                 ..Default::default()
             });
             let started = std::time::Instant::now();
@@ -1200,6 +1206,7 @@ fn kv_replay_vllm_client_get_nil_ends_the_cached_prefix() {
             let ct = CHUNK_TOKENS;
             let server = Server::with_hooks(Hooks {
                 evict_after_exists: Some(key(2, 0)),
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 3)],
                 ..Default::default()
             });
             let rows = replay_on(
@@ -1231,6 +1238,7 @@ fn kv_replay_vllm_client_get_on_a_failed_connection_fails_its_request() {
             let ct = CHUNK_TOKENS;
             let server = Server::with_hooks(Hooks {
                 close_on_get: Some(key(1, 0)),
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 1)],
                 ..Default::default()
             });
             let started = std::time::Instant::now();
@@ -1326,6 +1334,7 @@ fn kv_replay_largeobj_lmcache_store_connections() {
         let ct = CHUNK_TOKENS;
         let server = Server::with_hooks(Hooks {
             largeobj: true,
+            wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 2)],
             ..Default::default()
         });
         let rows = replay_with(
@@ -1377,6 +1386,7 @@ fn kv_replay_largeobj_vllm_client() {
         let ct = CHUNK_TOKENS;
         let server = Server::with_hooks(Hooks {
             largeobj: true,
+            wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 2)],
             ..Default::default()
         });
         let rows = replay_on(
@@ -1447,6 +1457,10 @@ fn kv_replay_over_dma_vllm_matches_the_resp_outcome() {
         let server = Server::with_hooks(Hooks {
             evict_after_exists: Some(key(2, 0)),
             rdma_address: Some(address),
+            wait_before_exists: vec![
+                WaitBeforeExists::on_repeat(key(1, 0), 3),
+                WaitBeforeExists::on_repeat(key(4, 0), 5),
+            ],
             ..Default::default()
         });
         let rows = replay_with(
@@ -1565,6 +1579,7 @@ fn kv_replay_over_dma_tasks_fail_when_handshake_fails_on_reconnect() {
                 close_after_sets: Some((1, Duration::from_millis(50))),
                 rdma_address: Some(address),
                 fail_rdma_hello_after_close: true,
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 1)],
                 ..Default::default()
             });
             // Request 2 hits chunk 1 and must load it; request 3 misses and
@@ -1610,6 +1625,7 @@ fn kv_replay_over_dma_tasks_fail_when_reconnect_is_refused() {
                 close_after_sets: Some((1, Duration::from_millis(50))),
                 refuse_after_close: true,
                 rdma_address: Some(address),
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 1)],
                 ..Default::default()
             });
             let rows = replay_with(
@@ -1699,6 +1715,7 @@ fn kv_replay_over_dma_fails_run_when_registration_fails_on_reconnect() {
             let server = Server::with_hooks(Hooks {
                 close_after_sets: Some((1, Duration::from_millis(50))),
                 rdma_address: Some(address),
+                wait_before_exists: vec![WaitBeforeExists::on_first(key(2, 0), 1)],
                 ..Default::default()
             });
             cachecannon::dma::set_receive_buffer_registration_limit(1);
@@ -1746,6 +1763,7 @@ fn kv_replay_over_dma_disconnect_on_get_close_counts_eof() {
             let server = Server::with_hooks(Hooks {
                 close_on_get: Some(key(1, 0)),
                 rdma_address: Some(address),
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 1)],
                 ..Default::default()
             });
             let rows = replay_with(
@@ -1785,6 +1803,7 @@ fn kv_replay_over_dma_disconnect_on_get_timeout_counts_timeout() {
             let server = Server::with_hooks(Hooks {
                 delay_get: Some((key(1, 0), Duration::from_secs(3))),
                 rdma_address: Some(address),
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 1)],
                 ..Default::default()
             });
             let rows = replay_with(
@@ -1825,6 +1844,7 @@ fn kv_replay_over_dma_get_error_reply_cuts_prefix_and_keeps_connection() {
             let server = Server::with_hooks(Hooks {
                 error_on_rdma_get: Some(key(2, 0)),
                 rdma_address: Some(address),
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 3)],
                 ..Default::default()
             });
             let rows = replay_with(
@@ -1887,6 +1907,7 @@ fn kv_replay_over_dma_oversized_get_receipt_fails_request_and_reconnects() {
             let server = Server::with_hooks(Hooks {
                 oversized_rdma_get: Some(key(1, 0)),
                 rdma_address: Some(address),
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 1)],
                 ..Default::default()
             });
             let rows = replay_with(
