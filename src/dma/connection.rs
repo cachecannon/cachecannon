@@ -301,10 +301,8 @@ pub(crate) async fn dma_connection_task(
         metrics::CONNECTIONS_ACTIVE.decrement();
         if let Err(reason) = reason {
             tracing::debug!(worker = worker_id, %endpoint, "disconnected: {reason:?}");
-            if state.task_state.kv_replay.is_some() {
-                record_disconnect_reason(reason);
-                ringline::sleep(Duration::from_millis(100)).await;
-            }
+            record_disconnect_reason(reason);
+            ringline::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -338,6 +336,9 @@ async fn run_transfers(
         let phase = state.task_state.shared.phase();
         if phase.should_stop() {
             return Ok(());
+        }
+        if !dma.is_alive() {
+            return Err(DisconnectReason::Eof);
         }
         // Precheck is the runner's connectivity gate and the connect already satisfied it. Issuing
         // traffic here would count operations against a phase that is not measuring any.
@@ -576,7 +577,10 @@ async fn run_transfers(
         // failure may be the fabric or the control channel An error reply means the server answered
         // though, so it shouldn't disconnect the client.
         if failed && !is_error_response {
-            return Err(DisconnectReason::RecvError);
+            return Err(match &outcome {
+                Err(Error::Resp(ringline_redis::Error::ConnectionClosed)) => DisconnectReason::Eof,
+                _ => DisconnectReason::RecvError,
+            });
         }
     }
 }

@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against an in-process server only, not against the module.
 
 ### Fixed
+- A plain `protocol = "dma"` workload now counts disconnects and backs off before reconnecting.
+  Previously a server close, a request timeout or a failed transfer left every disconnect counter at
+  0, and the task reconnected immediately. A server close now counts as `disconnects_eof`, a request
+  timeout as `disconnects_timeout` and any other failed transfer as `disconnects_recv_error`, and the
+  task waits 100 ms before reconnecting, as `protocol = "resp"` and `[workload.kv_replay]` over DMA
+  already did.
 - The release workflow failed to sign .rpm packages on GitHub's Ubuntu 26.04 runners (RPM 6), so
   v0.1.0 was tagged but its .deb and .rpm packages and its GitHub release were never published.
   v0.1.1 carries the same fix and is the first 0.1 release with published packages.
@@ -38,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   would remove the packages that were not downloaded from the repository. A failed download now
   stops the script before the upload. The scripts in every release from v0.0.1 through v0.1.1
   have this bug.
+- CI: `Test (ubuntu-latest)` failed intermittently with `io_uring_setup(2): Cannot allocate memory`.
+  Kernels without 68477e4c562e return that when no contiguous 4 MiB block is free for a ring. The
+  job now builds the tests, drops the file cache and compacts memory before it runs them.
 - After a publish, the package CDN could keep serving the previous APT `dists/stable/Release` for
   much longer than 5 minutes, next to the new `Release.gpg`, so a client that fell back from
   `InRelease` to those two files got a signature that did not match. The publish scripts dropped
