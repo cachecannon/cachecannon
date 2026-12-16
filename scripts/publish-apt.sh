@@ -94,10 +94,12 @@ aws s3 sync "$REPO_DIR/" "s3://$S3_BUCKET/" \
     --exclude ".git/*" \
     --cache-control "max-age=300"
 
+# REPLACE discards the headers set by the sync, so each copy sets Cache-Control
+# again; without it CloudFront keeps the object for its default TTL.
 aws s3 cp "s3://$S3_BUCKET/dists/$DIST/Release" "s3://$S3_BUCKET/dists/$DIST/Release" \
-    --content-type "text/plain" --metadata-directive REPLACE
+    --content-type "text/plain" --metadata-directive REPLACE --cache-control "max-age=300"
 
 aws s3 cp "s3://$S3_BUCKET/gpg-key.asc" "s3://$S3_BUCKET/gpg-key.asc" \
-    --content-type "application/pgp-keys" --metadata-directive REPLACE
+    --content-type "application/pgp-keys" --metadata-directive REPLACE --cache-control "max-age=300"
 
 echo "=== APT repository published successfully ==="
