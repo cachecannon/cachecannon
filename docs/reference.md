@@ -437,7 +437,8 @@ transfer's reply and has one registered receive buffer per connection
 run a request's GETs serially on one connection and overstate load times.
 Lookup connections send the same `EXISTS` pipeline on the DMA connection's RESP
 control channel (the lookup relies on the module's keys answering `EXISTS` like
-any other key, which has not been checked against the real module) and skip
+any other key: that was verified over TCP, where keys written by `BLOB.TCP_SET`
+answer `EXISTS` 1, but not over `BLOB.RDMA_SET` / EFA) and skip
 registering a receive buffer. Each load- or store-priority connection runs one
 transfer at a time: each GET is the module's RDMA read (`BLOB.RDMA_GET`, or
 `DMA.GET` with `[dma] module = "vdma"`) into the connection's registered
@@ -459,9 +460,11 @@ object bytes moved over the fabric, as the `protocol = "dma"` workload does
 bytes on the socket, framing included.
 
 A GET answered with nil (no transfer) after its `EXISTS` answered 1 counts in
-`kv_get_nil`. A transfer the server answers with an error reply ends the cached
-prefix at its chunk, counts in `request_errors`, and keeps the connection open.
-Any other failed transfer (the control channel, the fabric, a timeout, or a
+`kv_get_nil`. A GET the server answers with an error reply ends the cached
+prefix at its chunk, counts in `request_errors`, and keeps the connection open;
+a SET the server answers with an error reply counts in `request_errors` and
+keeps the connection open, and cuts no prefix. Any other failed transfer (the
+control channel, the fabric, a timeout, or a
 receipt that fails its checks, such as `[dma] checksum = true` finding a
 mismatch or a byte count exceeding buffer capacity) fails the request, counts
 it in `kv_requests_failed`, drops the connection, records the disconnect
