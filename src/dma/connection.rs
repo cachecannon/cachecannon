@@ -20,8 +20,9 @@ use crate::metrics;
 use crate::worker::{
     CloseConn, DisconnectReason, InFlight, Phase, SharedWorkerState, check_resp_redirect_parsed,
     confirm_prefill_key, dispatcher, establish_connection, handed_to_new_owner,
-    max_routing_attempts, parse_resp_redirect, record_counters, recv_with_timeout,
-    resolve_tls_server_name, route_key, take_token, value_offset, wait_for_token, write_key,
+    max_routing_attempts, parse_resp_redirect, record_counters, record_disconnect_reason,
+    recv_with_timeout, resolve_tls_server_name, route_key, take_token, value_offset,
+    wait_for_token, write_key,
 };
 
 thread_local! {
@@ -77,7 +78,7 @@ impl CloseConn for DmaClient {
 }
 
 /// A window of this worker's registered value pool, or `None` if the pool never registered.
-fn source_window(at: usize, length: usize) -> Option<RegionWindow> {
+pub(crate) fn source_window(at: usize, length: usize) -> Option<RegionWindow> {
     SOURCE.with(|slot| slot.borrow().as_ref()?.slice(at, length))
 }
 
@@ -158,10 +159,22 @@ pub(crate) async fn dma_connection_task(
     let endpoint = state.task_state.endpoints[endpoint_idx];
     let config = &state.task_state.config;
     let worker_id = state.task_state.worker_id;
-    let capacity = config
-        .dma
-        .buffer_capacity
-        .unwrap_or(config.workload.values.length);
+    // A KV replay's GET lands a whole object, so each load- or store-priority
+    // connection's receive buffer holds the largest one. The runner checked a
+    // configured capacity against it before any worker started.
+    let capacity = match state.task_state.kv_replay {
+        Some(ref kv) => match kv.dma_buffer_capacity(config.dma.buffer_capacity) {
+            Ok(capacity) => capacity,
+            Err(error) => {
+                tracing::error!(worker = worker_id, "{error}");
+                return;
+            }
+        },
+        None => config
+            .dma
+            .buffer_capacity
+            .unwrap_or(config.workload.values.length),
+    };
     let dialect = match config.dma.module {
         DmaModule::Vdma => Dialect::Vdma,
         DmaModule::LargeObj => Dialect::LargeObj,
@@ -192,6 +205,9 @@ pub(crate) async fn dma_connection_task(
         {
             Ok(connection) => connection,
             Err(_) => {
+                if state.task_state.kv_replay.is_some() {
+                    crate::kvreplay::note_connect_failed();
+                }
                 ringline::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -200,15 +216,50 @@ pub(crate) async fn dma_connection_task(
         metrics::CONNECTIONS_ACTIVE.increment();
         let client = ringline_redis::Client::new(connection);
         // Registration happens here, not on first use: `fi_mr_reg` pins pages and is slow, and
-        // paying it inside the measured phase would land in the latency histogram.
-        let dma = match DmaClient::connect(client, fabric.clone(), capacity, dialect).await {
-            Ok(dma) => dma.with_checksum(config.dma.checksum),
-            Err(error) => {
-                tracing::debug!(worker = worker_id, %endpoint, "dma handshake failed: {error}");
+        // paying it inside the measured phase would land in the latency histogram. Under
+        // `kv_replay`, lookup-only connections only send EXISTS on the control channel, so they
+        // skip registering a receive buffer.
+        let dma = if let Some(ref kv) = state.task_state.kv_replay {
+            let mut dma = match DmaClient::connect_without_buffer(client, fabric.clone(), dialect)
+                .await
+            {
+                Ok(dma) => dma.with_checksum(config.dma.checksum),
+                Err(error) => {
+                    tracing::debug!(worker = worker_id, %endpoint, "dma handshake failed: {error}");
+                    metrics::CONNECTIONS_ACTIVE.decrement();
+                    metrics::CONNECTIONS_FAILED.increment();
+                    crate::kvreplay::note_connect_failed();
+                    ringline::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            // No `.await` between this role check and `drive_dma` claiming its role on this
+            // single-threaded worker, so the two agree on whether a receive buffer is needed.
+            if crate::kvreplay::dma_needs_receive_buffer()
+                && let Err(error) = dma.register_buffer(capacity)
+            {
+                let message = format!(
+                    "kv_replay: registering a {capacity}-byte receive buffer failed: {error}; \
+                     lower load_connections + store_connections or raise RLIMIT_MEMLOCK"
+                );
+                tracing::error!(worker = worker_id, %endpoint, "{message}");
+                kv.fail(message);
+                dma.close();
                 metrics::CONNECTIONS_ACTIVE.decrement();
                 metrics::CONNECTIONS_FAILED.increment();
-                ringline::sleep(Duration::from_millis(100)).await;
-                continue;
+                return;
+            }
+            dma
+        } else {
+            match DmaClient::connect(client, fabric.clone(), capacity, dialect).await {
+                Ok(dma) => dma.with_checksum(config.dma.checksum),
+                Err(error) => {
+                    tracing::debug!(worker = worker_id, %endpoint, "dma handshake failed: {error}");
+                    metrics::CONNECTIONS_ACTIVE.decrement();
+                    metrics::CONNECTIONS_FAILED.increment();
+                    ringline::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             }
         };
 
@@ -217,23 +268,43 @@ pub(crate) async fn dma_connection_task(
             state.mark_precheck_done();
         }
 
-        let mut connection = Connection {
-            dma,
-            // only pipeline depth 1 currently supported
-            inflight: InFlight::new(config.connection.request_timeout, 1),
+        let reason = match state.task_state.kv_replay {
+            Some(ref kv) => {
+                let mut dma = dma;
+                let ctx = crate::kvreplay::KvConn {
+                    kv,
+                    shared: &state.task_state.shared,
+                    value_pool: &state.task_state.value_pool,
+                    pipeline_depth: config.connection.pipeline_depth,
+                    request_timeout: config.connection.request_timeout,
+                };
+                crate::kvreplay::drive_dma(&mut dma, config.dma.checksums_writes(), &ctx, &mut rng)
+                    .await
+            }
+            None => {
+                let mut connection = Connection {
+                    dma,
+                    // only pipeline depth 1 currently supported
+                    inflight: InFlight::new(config.connection.request_timeout, 1),
+                };
+                run_transfers(
+                    &mut connection,
+                    &state,
+                    endpoint_idx,
+                    &mut rng,
+                    &mut key_buf,
+                    &mut backfill_queue,
+                )
+                .await
+            }
         };
-        let reason = run_transfers(
-            &mut connection,
-            &state,
-            endpoint_idx,
-            &mut rng,
-            &mut key_buf,
-            &mut backfill_queue,
-        )
-        .await;
         metrics::CONNECTIONS_ACTIVE.decrement();
         if let Err(reason) = reason {
             tracing::debug!(worker = worker_id, %endpoint, "disconnected: {reason:?}");
+            if state.task_state.kv_replay.is_some() {
+                record_disconnect_reason(reason);
+                ringline::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
 }

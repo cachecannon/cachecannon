@@ -71,6 +71,12 @@
 //!
 //! Token accounting is in [`cached_tokens`].
 //!
+//! Under `protocol = "dma"` (`kvreplay/dma.rs`), config load requires
+//! `client = "vllm"`. Lookup connections send the EXISTS pipeline on the DMA
+//! connection's RESP control channel and skip registering a receive buffer;
+//! load-priority and store-priority connections run one RDMA GET or SET at a
+//! time (`protocol = "dma"` requires `pipeline_depth = 1`).
+//!
 //! Timing: the trace's timestamps divided by `speedup` (open loop), or as
 //! fast as connections free up (`speedup = 0`, closed loop). Each worker runs
 //! one dispatcher task that hands trace requests to its idle connections and
@@ -100,6 +106,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "dma")]
+mod dma;
+#[cfg(feature = "dma")]
+pub(crate) use dma::drive_dma;
 
 /// Header of the `requests_out` CSV. One row per trace request that
 /// completed; see `docs/reference.md` "KV-cache replay" for the columns.
@@ -148,6 +159,9 @@ pub struct KvReplay {
     start: OnceLock<Instant>,
     /// Requests finished, replayed or failed.
     finished: AtomicUsize,
+    /// Fatal worker error that ends the replay immediately (such as a DMA
+    /// receive-buffer registration failure).
+    fatal_error: OnceLock<String>,
     log: Option<Mutex<BufWriter<File>>>,
 }
 
@@ -231,6 +245,7 @@ impl KvReplay {
             max_objects,
             start: OnceLock::new(),
             finished: AtomicUsize::new(0),
+            fatal_error: OnceLock::new(),
             log,
         })
     }
@@ -257,10 +272,27 @@ impl KvReplay {
         }
     }
 
-    /// The error that stopped the reader thread before the end of the
-    /// trace, if one did. The requests after it were not replayed.
-    pub fn trace_error(&self) -> Option<String> {
-        self.reader.error.get().cloned()
+    /// The error that stopped the replay, if one did: a fatal worker error
+    /// (such as a DMA receive-buffer registration failure), or a read error
+    /// that stopped the reader thread before the end of the trace (requests
+    /// after it were not replayed).
+    pub fn error(&self) -> Option<String> {
+        self.fatal_error
+            .get()
+            .or_else(|| self.reader.error.get())
+            .cloned()
+    }
+
+    /// Record a fatal worker error that ends the replay immediately. Only the
+    /// first error is kept.
+    #[cfg(feature = "dma")]
+    pub(crate) fn fail(&self, message: String) {
+        let _ = self.fatal_error.set(message);
+    }
+
+    /// True once a fatal worker error has been recorded via `fail`.
+    pub fn has_fatal_error(&self) -> bool {
+        self.fatal_error.get().is_some()
     }
 
     pub fn closed_loop(&self) -> bool {
@@ -284,6 +316,13 @@ impl KvReplay {
     /// sized for.
     pub fn max_object_size(&self) -> usize {
         self.mapper.max_object_size() as usize
+    }
+
+    /// The registered receive buffer each `protocol = "dma"` load- or
+    /// store-priority connection needs: every GET lands one whole object in
+    /// it. `configured` is `dma.buffer_capacity`; unset, the largest object.
+    pub fn dma_buffer_capacity(&self, configured: Option<usize>) -> Result<usize, String> {
+        dma_buffer_capacity(configured, self.max_object_size())
     }
 
     /// EXISTS one request can send at once.
@@ -495,6 +534,18 @@ pub fn geometry(cfg: &crate::config::KvReplay) -> Result<Geometry, String> {
         .sharding()
         .map_err(|e| format!("kv_replay geometry: {e}"))?;
     Ok(geometry)
+}
+
+/// See [`KvReplay::dma_buffer_capacity`].
+fn dma_buffer_capacity(configured: Option<usize>, max_object: usize) -> Result<usize, String> {
+    match configured {
+        None => Ok(max_object),
+        Some(capacity) if capacity >= max_object => Ok(capacity),
+        Some(capacity) => Err(format!(
+            "kv_replay: dma.buffer_capacity ({capacity}) must hold the largest object \
+             ({max_object} bytes); raise it or leave it unset"
+        )),
+    }
 }
 
 /// Chunks of the lookup's prefix hit: the chunks before the first one with a
@@ -846,6 +897,13 @@ struct KvDispatcher {
 }
 
 impl KvDispatcher {
+    /// Whether a connecting task will take a load- or store-priority role rather
+    /// than a lookup-only role.
+    #[cfg(any(feature = "dma", test))]
+    fn needs_priority_connection(&self) -> bool {
+        self.loading.get() < self.load_target.get() || self.storing.get() < self.store_target.get()
+    }
+
     /// Wait for the next trace request. Once the trace is exhausted this
     /// waits until the run stops (or a request is handed back), and returns
     /// `None` when the run stops.
@@ -1220,9 +1278,10 @@ thread_local! {
 ///
 /// `loads` of the worker's `connections` are load-priority connections and
 /// `stores` store connections (store-priority with `client = "vllm"`): the
-/// first connections to enter [`drive`] take those roles, load-priority
-/// first, and a connection entering it again after a reconnect takes one
-/// while fewer than `loads` or `stores` hold it.
+/// first connections to enter [`drive`] (or `drive_dma` under
+/// `protocol = "dma"`) take those roles, load-priority first, and a connection
+/// entering it again after a reconnect takes one while fewer than `loads` or
+/// `stores` hold it.
 pub(crate) fn start_dispatcher(
     kv: Arc<KvReplay>,
     shared: Arc<SharedState>,
@@ -1265,11 +1324,26 @@ fn dispatcher() -> Option<Rc<KvDispatcher>> {
     DISPATCHER.with(|d| d.borrow().clone())
 }
 
-/// Note a failed connect attempt on this worker (including a failed `HELLO 3`
-/// or precheck PING on a new connection), or a connection closed before it
-/// ran a request. A request handed back while none of the worker's
+/// Whether the next `protocol = "dma"` connection entering [`drive_dma`] will
+/// take a load- or store-priority role and therefore needs a registered receive
+/// buffer. Lookup-only connections only send EXISTS on the control channel and
+/// skip the registration.
+///
+/// Called synchronously on this single-threaded worker right before entering
+/// [`drive_dma`] (with no `.await` in between), so the role check agrees with
+/// the role [`drive_dma`] claims.
+#[cfg(feature = "dma")]
+pub(crate) fn dma_needs_receive_buffer() -> bool {
+    dispatcher().is_some_and(|d| d.needs_priority_connection())
+}
+
+/// Note a failed connect attempt on this worker (including a failed `HELLO 3`,
+/// DMA handshake, or precheck PING on a new connection), or a connection closed
+/// before it ran a request. A request handed back while none of the worker's
 /// connections is connected is failed once a reconnect attempt has failed,
-/// rather than waiting for one that may never succeed.
+/// rather than waiting for one that may never succeed. Under `protocol = "dma"`,
+/// receive-buffer registration failure is fatal and ends the run instead of
+/// calling this.
 pub(crate) fn note_connect_failed() {
     if let Some(d) = dispatcher() {
         d.connect_failures.set(d.connect_failures.get() + 1);
@@ -1510,6 +1584,57 @@ pub(crate) struct KvConn<'a> {
     pub request_timeout: Duration,
 }
 
+/// A connection a `client = "vllm"` load- or store-priority loop sends
+/// single-object GET and SET tasks on: a RESP client, or under
+/// `protocol = "dma"` a DMA client (`kvreplay/dma.rs`).
+trait TaskTransport {
+    fn is_alive(&self) -> bool;
+
+    /// GET object `i` of `s`.
+    async fn get_one(
+        &mut self,
+        inflight: &mut InFlight,
+        s: &Scratch,
+        i: usize,
+    ) -> Result<Loaded, Failure>;
+
+    /// SET object `i` of `s`.
+    async fn set_one(
+        &mut self,
+        ctx: &KvConn<'_>,
+        rng: &mut Xoshiro256PlusPlus,
+        inflight: &mut InFlight,
+        s: &Scratch,
+        i: usize,
+    ) -> Result<(), Failure>;
+}
+
+impl TaskTransport for ringline_redis::Client {
+    fn is_alive(&self) -> bool {
+        ringline_redis::Client::is_alive(self)
+    }
+
+    async fn get_one(
+        &mut self,
+        inflight: &mut InFlight,
+        s: &Scratch,
+        i: usize,
+    ) -> Result<Loaded, Failure> {
+        load(self, inflight, s, i..i + 1, 1).await
+    }
+
+    async fn set_one(
+        &mut self,
+        ctx: &KvConn<'_>,
+        rng: &mut Xoshiro256PlusPlus,
+        inflight: &mut InFlight,
+        s: &Scratch,
+        i: usize,
+    ) -> Result<(), Failure> {
+        store(self, ctx, rng, inflight, s, &[i], 1).await
+    }
+}
+
 /// Replay trace requests on one connected RESP client until the run stops or
 /// the connection fails.
 pub(crate) async fn drive(
@@ -1533,7 +1658,20 @@ pub(crate) async fn drive(
         }
         return drive_stores(client, ctx, rng, &dispatch).await;
     }
-    let _live = Live::new(&dispatch);
+    drive_lookup(client, ctx, rng, &dispatch).await
+}
+
+/// Run the request/lookup loop on `client` (a RESP connection, or under
+/// `protocol = "dma"` with `client = "vllm"` the DMA connection's RESP control
+/// channel).
+async fn drive_lookup(
+    client: &mut ringline_redis::Client,
+    ctx: &KvConn<'_>,
+    rng: &mut Xoshiro256PlusPlus,
+    dispatch: &Rc<KvDispatcher>,
+) -> Result<(), DisconnectReason> {
+    let vllm = dispatch.vllm.get();
+    let _live = Live::new(dispatch);
     let store_inline = !vllm && dispatch.store_target.get() == 0;
     // With `client = "vllm"`: the request's objects and SETs, when it has a
     // store to queue.
@@ -1588,7 +1726,7 @@ pub(crate) async fn drive(
                 &mut scratch,
                 &job.req,
                 ready_from,
-                &dispatch,
+                dispatch,
                 &mut queued,
             )
             .await
@@ -1763,12 +1901,12 @@ impl Failure {
 }
 
 /// With `client = "vllm"`: send this worker's queued GET and SET tasks on
-/// one connected RESP client, one at a time, until the run stops or the
-/// connection fails. A load-priority connection (`load_priority`) takes the
+/// one connected client (RESP or DMA), one at a time, until the run stops or
+/// the connection fails. A load-priority connection (`load_priority`) takes the
 /// oldest GET, or the oldest SET when no GET is queued; a store-priority
 /// connection the reverse.
-async fn drive_tasks(
-    client: &mut ringline_redis::Client,
+async fn drive_tasks<T: TaskTransport>(
+    client: &mut T,
     ctx: &KvConn<'_>,
     rng: &mut Xoshiro256PlusPlus,
     dispatch: &Rc<KvDispatcher>,
@@ -1805,7 +1943,7 @@ async fn drive_tasks(
         }
         match task.op {
             TaskOp::Get(job, i) => {
-                match load(client, &mut inflight, &job.s, i..i + 1, 1).await {
+                match client.get_one(&mut inflight, &job.s, i).await {
                     Ok(found) => job.answered(found),
                     Err(failure) => {
                         // The GET may have reached the server; the request is
@@ -1819,7 +1957,7 @@ async fn drive_tasks(
                 if job.first_sent.get().is_none() {
                     job.first_sent.set(Some(Instant::now()));
                 }
-                match store(client, ctx, rng, &mut inflight, &job.s, &[i], 1).await {
+                match client.set_one(ctx, rng, &mut inflight, &job.s, i).await {
                     Ok(()) => job.answered(ctx.kv, ctx.shared),
                     Err(failure) => {
                         job.fail(ctx.kv);
@@ -2463,14 +2601,14 @@ mod tests {
             state.stopped.store(true, Ordering::Release);
         });
         kv.wait_read_ahead(&AtomicBool::new(true));
-        assert_eq!(kv.trace_error().as_deref(), Some("bad row"));
+        assert_eq!(kv.error().as_deref(), Some("bad row"));
         reader.join().unwrap();
 
         // Interrupted: returns although the reader has neither stopped nor
         // filled the channel.
         kv.reader = Arc::new(ReaderState::default());
         kv.wait_read_ahead(&AtomicBool::new(false));
-        assert_eq!(kv.trace_error(), None);
+        assert_eq!(kv.error(), None);
     }
 
     /// An empty channel while the reader is still running is "not ready",
@@ -2570,6 +2708,35 @@ mod tests {
         assert_eq!(d.stores_queued.get(), 0);
         assert_eq!(take(false), None);
         assert!(d.queue_store_tasks(&store(3), Some(1)));
+    }
+
+    /// A DMA GET lands a whole object in the connection's one registered
+    /// buffer, so a configured capacity below the largest object is refused.
+    #[test]
+    fn a_dma_buffer_holds_the_largest_object() {
+        assert_eq!(dma_buffer_capacity(None, 4096), Ok(4096));
+        assert_eq!(dma_buffer_capacity(Some(8192), 4096), Ok(8192));
+        assert_eq!(dma_buffer_capacity(Some(4096), 4096), Ok(4096));
+        let err = dma_buffer_capacity(Some(4095), 4096).unwrap_err();
+        assert!(err.contains("dma.buffer_capacity (4095)"), "{err}");
+    }
+
+    /// Only load- and store-priority connections register a DMA receive
+    /// buffer; once those targets are filled, lookup-only connections skip it.
+    #[test]
+    fn only_load_and_store_priority_connections_need_a_dma_buffer() {
+        let d = Rc::new(KvDispatcher::default());
+        d.load_target.set(1);
+        d.store_target.set(1);
+        assert!(d.needs_priority_connection());
+        let loading = Loading::new(&d);
+        assert!(d.needs_priority_connection());
+        let storing = Storing::new(&d);
+        assert!(!d.needs_priority_connection());
+        drop(loading);
+        assert!(d.needs_priority_connection());
+        drop(storing);
+        assert!(d.needs_priority_connection());
     }
 
     #[test]

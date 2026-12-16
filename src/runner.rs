@@ -104,6 +104,13 @@ pub fn run_benchmark_full(
         Some(ref kv) => Some(Arc::new(KvReplay::load(kv)?)),
         None => None,
     };
+    // Each DMA load- or store-priority connection registers one receive buffer
+    // that a GET lands a whole object in.
+    if let Some(ref kv) = kv_replay
+        && config.target.protocol == CacheProtocol::Dma
+    {
+        kv.dma_buffer_capacity(config.dma.buffer_capacity)?;
+    }
     // Object trace replay: check the trace's columns and read its largest
     // object size from the footer before anything starts.
     let trace_replay = match config.workload.trace_replay {
@@ -503,16 +510,22 @@ pub fn run_benchmark_full(
 
         // Handle precheck -> prefill/warmup transition
         if current_phase == Phase::Precheck {
+            if kv_replay.as_ref().is_some_and(|kv| kv.has_fatal_error()) {
+                shared.set_phase(Phase::Stop);
+                actual_duration = Duration::ZERO;
+                break;
+            }
             let precheck_complete = shared.precheck_complete_count();
             if precheck_complete >= num_threads {
                 let elapsed = precheck_start.map_or(Duration::ZERO, |t| t.elapsed());
                 formatter.print_precheck_ok(elapsed);
-                // A read error in the trace's first READ_AHEAD requests is
-                // known now; stop before any trace request runs. The error
-                // is returned after the (empty) results.
+                // A read error in the trace's first READ_AHEAD requests (or a
+                // fatal worker error such as DMA receive-buffer registration
+                // failure) is known now; stop before any trace request runs.
+                // The error is returned after the (empty) results.
                 if let Some(ref kv) = kv_replay {
                     kv.wait_read_ahead(&running);
-                    if kv.trace_error().is_some() {
+                    if kv.error().is_some() {
                         shared.set_phase(Phase::Stop);
                         actual_duration = Duration::ZERO;
                         break;
@@ -737,8 +750,11 @@ pub fn run_benchmark_full(
         let saturation_done = saturation_state.as_ref().is_some_and(|s| s.is_completed());
         let has_saturation = config.workload.saturation_search.is_some();
         let time_done = elapsed >= warmup + duration;
-        // A KV replay also ends when every trace request has finished.
-        let kv_done = kv_replay.as_ref().is_some_and(|kv| kv.is_finished())
+        // A KV replay also ends when every trace request has finished, or on a
+        // fatal worker error (such as DMA receive-buffer registration failure).
+        let kv_done = kv_replay
+            .as_ref()
+            .is_some_and(|kv| kv.is_finished() || kv.has_fatal_error())
             || trace_replay.as_ref().is_some_and(|t| t.is_finished());
         if kv_done && running_start.is_none() {
             actual_duration = Duration::ZERO;
@@ -1136,7 +1152,7 @@ pub fn run_benchmark_full(
 
     // The results above cover the requests before the error; the run still
     // fails, because it did not replay the trace it was given.
-    if let Some(e) = kv_replay.as_ref().and_then(|kv| kv.trace_error()) {
+    if let Some(e) = kv_replay.as_ref().and_then(|kv| kv.error()) {
         return Err(e.into());
     }
     // A trace that finished with no request recorded: during warmup the run
@@ -1615,14 +1631,19 @@ impl SendLoad {
         }
     }
 
-    /// KV replay connections: SETs carry objects of up to the largest
-    /// object size, and a lookup sends the EXISTS of the request with the
-    /// most objects at once.
+    /// KV replay connections: over RESP, SETs carry objects of up to the
+    /// largest object size (under DMA, payloads travel over libfabric rather
+    /// than TCP), and a lookup sends the EXISTS of the request with the most
+    /// objects at once.
     fn kv_replay(config: &Config, kv: &KvReplay) -> Self {
         let key_len = kv.max_key_len();
         Self {
             key_len,
-            value_len: kv.max_object_size(),
+            value_len: if config.target.protocol == CacheProtocol::Dma {
+                0
+            } else {
+                kv.max_object_size()
+            },
             lookup_bytes: kv.max_objects().saturating_mul(key_len + REQUEST_FRAMING),
             ..Self::main(config)
         }
@@ -1952,6 +1973,58 @@ mod tests {
             tls: false,
             lookup_bytes: 0,
         }
+    }
+
+    #[test]
+    fn kv_replay_over_dma_omits_value_bytes_from_send_pool() {
+        let path = std::env::temp_dir().join(format!(
+            "cachecannon-runner-dma-sendload-{}.parquet",
+            std::process::id()
+        ));
+        let mut w = kvtrace::RequestWriter::create(&path, 16, 1).unwrap();
+        w.write(&kvtrace::Request {
+            timestamp: 0,
+            req_id: 1,
+            input_tokens: 16,
+            output_tokens: 1,
+            chunks: vec![1],
+            session_id: None,
+        })
+        .unwrap();
+        w.finish().unwrap();
+        let kv_cfg = crate::config::KvReplay {
+            trace: path.clone(),
+            speedup: 0.0,
+            model_config: None,
+            kv_dtype: None,
+            kv_bytes_per_token: Some(4096), // 64 KiB objects
+            mla: false,
+            tp: 1,
+            write_rule: Default::default(),
+            key_prefix: "kv:".into(),
+            key_format: Default::default(),
+            requests_out: None,
+            client: crate::config::KvClient::Vllm,
+            store_connections: 1,
+            load_connections: 1,
+            store_queue: None,
+        };
+        let kv = super::KvReplay::load(&kv_cfg).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut resp_cfg = test_config();
+        resp_cfg.connection.connections = 512;
+        resp_cfg.connection.pipeline_depth = 1;
+        resp_cfg.target.tls = true;
+        let resp_load = SendLoad::kv_replay(&resp_cfg, &kv);
+
+        let mut dma_cfg = resp_cfg.clone();
+        dma_cfg.target.protocol = super::CacheProtocol::Dma;
+        let dma_load = SendLoad::kv_replay(&dma_cfg, &kv);
+
+        assert_eq!(resp_load.value_len, 65536);
+        assert_eq!(dma_load.value_len, 0);
+        assert!(send_pool_slots(&[dma_load], 1) < send_pool_slots(&[resp_load], 1));
     }
 
     #[test]

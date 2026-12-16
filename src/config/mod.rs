@@ -953,8 +953,10 @@ pub struct Dma {
     /// domains.
     #[serde(default)]
     pub interfaces: Vec<String>,
-    /// Registered buffer size per connection. Defaults to the workload's value length. Registered
-    /// memory multiplies with connection count, against `RLIMIT_MEMLOCK`.
+    /// Registered buffer size per connection. Defaults to the workload's value length, or under
+    /// `[workload.kv_replay]`, the trace's largest object. Registered memory multiplies with
+    /// connection count (under `[workload.kv_replay]`, `load_connections + store_connections`),
+    /// against `RLIMIT_MEMLOCK`.
     #[serde(default)]
     pub buffer_capacity: Option<usize>,
     /// Verify the CRC-32c the server returns with a read, and, under vdma, send one with each write.
@@ -1242,9 +1244,13 @@ impl Config {
                 ));
             }
 
+            // A KV replay's GETs land objects of the trace's sizes, not `values.length`; its
+            // capacity is checked against the largest object when the run starts
+            // (`KvReplay::dma_buffer_capacity`).
             #[cfg(feature = "dma")]
             if let Some(capacity) = self.dma.buffer_capacity
                 && capacity < self.workload.values.length
+                && self.workload.kv_replay.is_none()
             {
                 return Err(ConfigError::Validation(format!(
                     "dma.buffer_capacity ({capacity}) must hold workload.values.length ({})",
@@ -1568,12 +1574,27 @@ impl Config {
         if self.connection.pipeline_depth == 0 {
             return bad("needs connection.pipeline_depth >= 1");
         }
-        self.validate_kv_store_connections(kv)?;
         // The lookup is one pipeline of EXISTS per connection, so every key a
         // request touches must live on the server that connection reaches.
-        if !matches!(self.target.protocol, Protocol::Resp | Protocol::Resp3) {
-            return bad("needs protocol resp or resp3 (it issues EXISTS, GET and SET)");
+        // Under `dma` the EXISTS go over the control connection and the GETs
+        // and SETs are the module's transfers.
+        if !matches!(
+            self.target.protocol,
+            Protocol::Resp | Protocol::Resp3 | Protocol::Dma
+        ) {
+            return bad("needs protocol resp, resp3 or dma (it issues EXISTS, GET and SET)");
         }
+        // The DMA client runs one transfer per connection, so `client = "lmcache"`
+        // would run a request's GETs serially and overstate load times.
+        if self.target.protocol == Protocol::Dma && kv.client != KvClient::Vllm {
+            return bad(
+                "protocol = \"dma\" requires client = \"vllm\" with load_connections and/or \
+                 store_connections (the DMA client runs one transfer per connection, so \
+                 client = \"lmcache\" would run a request's GETs serially and overstate load \
+                 times)",
+            );
+        }
+        self.validate_kv_store_connections(kv)?;
         if self.target.cluster || self.target.endpoints.len() > 1 {
             return bad(
                 "needs a single endpoint; cluster and multi-endpoint routing are not supported",
@@ -3128,5 +3149,82 @@ mod append_config_tests {
         assert!(dma_config("buffer_capacity = 4096").is_ok());
         let error = dma_config("buffer_capacity = 4095").unwrap_err();
         assert!(error.to_string().contains("buffer_capacity"), "{error}");
+    }
+
+    /// A DMA config with `[workload.kv_replay]` (`client = "vllm"`) and `extra` appended.
+    #[cfg(feature = "dma")]
+    fn dma_kv_config(extra: &str) -> Result<Config, ConfigError> {
+        parse_config(&format!(
+            "[general]\nthreads = 1\n\
+             [target]\nendpoints = [\"127.0.0.1:6379\"]\nprotocol = \"dma\"\n\
+             [connection]\nconnections = 3\n\
+             [workload.kv_replay]\ntrace = \"t.parquet\"\nkv_bytes_per_token = 4\n\
+             client = \"vllm\"\nload_connections = 1\nstore_connections = 1\n\
+             {extra}\n"
+        ))
+    }
+
+    #[cfg(feature = "dma")]
+    #[test]
+    fn kv_replay_over_dma_requires_vllm_client() {
+        // Default client ("lmcache") is refused.
+        let defaulted = parse_config(
+            "[general]\nthreads = 1\n\
+             [target]\nendpoints = [\"127.0.0.1:6379\"]\nprotocol = \"dma\"\n\
+             [connection]\nconnections = 2\n\
+             [workload.kv_replay]\ntrace = \"t.parquet\"\nkv_bytes_per_token = 4\n",
+        )
+        .unwrap_err()
+        .to_string();
+        for want in ["client = \"vllm\"", "load_connections", "store_connections"] {
+            assert!(defaulted.contains(want), "missing {want} in: {defaulted}");
+        }
+
+        // Explicit client = "lmcache" (with or without store_connections) is refused too.
+        for kv_extra in [
+            "client = \"lmcache\"",
+            "client = \"lmcache\"\nstore_connections = 1",
+        ] {
+            let err = parse_config(&format!(
+                "[general]\nthreads = 1\n\
+                 [target]\nendpoints = [\"127.0.0.1:6379\"]\nprotocol = \"dma\"\n\
+                 [connection]\nconnections = 2\n\
+                 [workload.kv_replay]\ntrace = \"t.parquet\"\nkv_bytes_per_token = 4\n\
+                 {kv_extra}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            for want in ["client = \"vllm\"", "load_connections", "store_connections"] {
+                assert!(err.contains(want), "missing {want} in: {err}");
+            }
+        }
+    }
+
+    #[cfg(feature = "dma")]
+    #[test]
+    fn kv_replay_runs_over_dma() {
+        let config = dma_kv_config("").unwrap();
+        assert_eq!(config.target.protocol, Protocol::Dma);
+        assert_eq!(config.dma.module, DmaModule::LargeObj);
+        let vdma = dma_kv_config("[dma]\nmodule = \"vdma\"").unwrap();
+        assert_eq!(vdma.dma.module, DmaModule::Vdma);
+        // Checked against the largest object when the run starts, not against
+        // `values.length`, which a replay does not use.
+        dma_kv_config("[workload.values]\nlength = 4096\n[dma]\nbuffer_capacity = 64").unwrap();
+        // The DMA path's own limit, and the replay's, still apply.
+        let err = parse_config(
+            "[general]\nthreads = 1\n\
+             [target]\nendpoints = [\"127.0.0.1:6379\"]\nprotocol = \"dma\"\n\
+             [connection]\nconnections = 3\npipeline_depth = 2\n\
+             [workload.kv_replay]\ntrace = \"t.parquet\"\nkv_bytes_per_token = 4\n\
+             client = \"vllm\"\nload_connections = 1\nstore_connections = 1\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("pipeline_depth = 1"), "{err}");
+        let err = dma_kv_config("[workload]\nprefill = true")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("prefill"), "{err}");
     }
 }

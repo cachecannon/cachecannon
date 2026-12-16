@@ -48,3 +48,13 @@ requests_out = "kv-requests.csv"
 
 [admin]
 format = "clean"
+
+# The same replay against the Valkey large-object module (or vdma) over RDMA:
+# a build with `--features dma`, `protocol = "dma"` in [target],
+# `pipeline_depth = 1` in [connection], `client = "vllm"` with
+# `load_connections` and/or `store_connections` in [workload.kv_replay], and a
+# [dma] section as in config/largeobj.toml. Lookup connections send EXISTS on
+# the control channel without registering a receive buffer; each load- or
+# store-priority connection runs one GET or SET transfer at a time, with
+# `[dma] buffer_capacity` defaulting to the largest object. Not yet run against
+# the module.
