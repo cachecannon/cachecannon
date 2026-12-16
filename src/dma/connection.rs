@@ -337,6 +337,9 @@ async fn run_transfers(
         if phase.should_stop() {
             return Ok(());
         }
+        if !dma.is_alive() {
+            return Err(DisconnectReason::Eof);
+        }
         // Precheck is the runner's connectivity gate and the connect already satisfied it. Issuing
         // traffic here would count operations against a phase that is not measuring any.
         if phase == Phase::Precheck {
@@ -574,7 +577,10 @@ async fn run_transfers(
         // failure may be the fabric or the control channel An error reply means the server answered
         // though, so it shouldn't disconnect the client.
         if failed && !is_error_response {
-            return Err(DisconnectReason::RecvError);
+            return Err(match &outcome {
+                Err(Error::Resp(ringline_redis::Error::ConnectionClosed)) => DisconnectReason::Eof,
+                _ => DisconnectReason::RecvError,
+            });
         }
     }
 }

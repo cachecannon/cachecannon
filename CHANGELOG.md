@@ -31,11 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A plain `protocol = "dma"` workload now counts disconnects and backs off before reconnecting.
-  When its connection task's transfer loop returned an error (a server close, a request timeout, a
-  failed transfer), the reason went only to a debug log line: `disconnects_eof`,
-  `disconnects_recv_error`, `disconnects_timeout` and the other disconnect counters stayed at 0, and
-  the task reconnected immediately. The reason is recorded and the task waits 100 ms before
-  reconnecting, as `protocol = "resp"` and `[workload.kv_replay]` over DMA already did.
+  Previously a server close, a request timeout or a failed transfer left every disconnect counter at
+  0, and the task reconnected immediately. A server close now counts as `disconnects_eof`, a request
+  timeout as `disconnects_timeout` and any other failed transfer as `disconnects_recv_error`, and the
+  task waits 100 ms before reconnecting, as `protocol = "resp"` and `[workload.kv_replay]` over DMA
+  already did.
 - The release workflow failed to sign .rpm packages on GitHub's Ubuntu 26.04 runners (RPM 6), so
   v0.1.0 was tagged but its .deb and .rpm packages and its GitHub release were never published.
   v0.1.1 carries the same fix and is the first 0.1 release with published packages.

@@ -2110,13 +2110,37 @@ fn dma_workload_server_close_counts_a_disconnect() {
         });
         run_dma_workload(&server, "2s", 1, "");
 
-        // The DMA path reports every failed transfer as a receive error, where
-        // the RESP path tells a close (EOF) from a reset.
-        assert_eq!(metrics::DISCONNECTS_RECV_ERROR.value(), 1);
-        assert_eq!(metrics::DISCONNECTS_EOF.value(), 0);
+        assert_eq!(metrics::DISCONNECTS_EOF.value(), 1);
+        assert_eq!(metrics::DISCONNECTS_RECV_ERROR.value(), 0);
         assert_eq!(metrics::DISCONNECTS_TIMEOUT.value(), 0);
         assert_eq!(metrics::CONNECTIONS_FAILED.value(), 0);
         // It reconnected and kept working afterwards.
+        assert!(
+            server.ops("BLOB.RDMA_HELLO").len() >= 2,
+            "no reconnect after the close: {:?}",
+            server.log()
+        );
+    });
+}
+
+/// A server close while a request is in flight counts as `disconnects_eof` too:
+/// the failed transfer's `ConnectionClosed` is told apart from other failures.
+#[cfg(feature = "dma")]
+#[test]
+fn dma_workload_close_in_flight_counts_eof() {
+    common::kv::isolated("dma_workload_close_in_flight_counts_eof", || {
+        let (_fabric, address) = rdma_address();
+        let server = Server::with_hooks(Hooks {
+            rdma_address: Some(address),
+            // Close without replying to the first GET of this key.
+            close_on_get: Some(dma_key(0)),
+            ..Default::default()
+        });
+        run_dma_workload(&server, "2s", 1, "");
+
+        assert_eq!(metrics::DISCONNECTS_EOF.value(), 1);
+        assert_eq!(metrics::DISCONNECTS_RECV_ERROR.value(), 0);
+        assert_eq!(metrics::DISCONNECTS_TIMEOUT.value(), 0);
         assert!(
             server.ops("BLOB.RDMA_HELLO").len() >= 2,
             "no reconnect after the close: {:?}",
@@ -2136,11 +2160,11 @@ fn dma_workload_request_timeout_counts_a_timeout() {
         let server = Server::with_hooks(Hooks {
             rdma_address: Some(address),
             // Hold the reply to the first GET of this key well past the
-            // 1 s `request_timeout` the run is configured with.
-            delay_get: Some((dma_key(0), Duration::from_secs(10))),
+            // 250 ms `request_timeout` the run is configured with.
+            delay_get: Some((dma_key(0), Duration::from_secs(5))),
             ..Default::default()
         });
-        run_dma_workload(&server, "2s", 1, "request_timeout = \"1s\"");
+        run_dma_workload(&server, "2s", 1, "request_timeout = \"250ms\"");
 
         assert_eq!(metrics::DISCONNECTS_TIMEOUT.value(), 1);
         assert_eq!(metrics::DISCONNECTS_RECV_ERROR.value(), 0);
