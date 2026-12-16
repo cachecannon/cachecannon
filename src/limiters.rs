@@ -87,8 +87,9 @@ impl WorkerLimiter {
     /// Nothing may take tokens while this runs: the cap is briefly narrowed to
     /// less than one claim, so a concurrent take could not fund a claim, and a
     /// concurrent refill could re-add the time since the last take under the
-    /// restored cap. The runner calls it before setting the Warmup phase, and
-    /// every taker waits for Warmup or Running.
+    /// restored cap. The runner calls it before setting the Warmup phase (or,
+    /// for a zero-warmup `trace_replay`, before `TraceReplay::start`), and
+    /// every taker waits for that gate.
     ///
     /// `ratelimit` refills lazily, so lowering the cap alone is not enough:
     /// the next take would refill the time since the last one under the

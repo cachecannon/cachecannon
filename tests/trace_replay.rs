@@ -10,7 +10,7 @@
 mod common;
 
 use cachecannon::metrics::{BACKFILL_SET_COUNT, TRACE_ROWS, TRACE_ROWS_FAILED, TRACE_ROWS_SKIPPED};
-use cachecannon::{ColorMode, Config, OutputFormat, create_formatter, run_benchmark_full};
+use cachecannon::{Config, OutputFormatter, Results, Sample, run_benchmark_full};
 use cachetrace::{TraceEntry, TraceWriter};
 use common::kv::isolated;
 use std::collections::HashMap;
@@ -215,6 +215,19 @@ fn run(addr: SocketAddr, trace: &Path, connections: usize, extra: &str) -> Durat
     start.elapsed()
 }
 
+struct CaptureDropped(Arc<Mutex<Option<u64>>>);
+
+impl OutputFormatter for CaptureDropped {
+    fn print_config(&self, _: &Config) {}
+    fn print_warmup(&self, _: Duration) {}
+    fn print_running(&self, _: Duration) {}
+    fn print_header(&self) {}
+    fn print_sample(&self, _: &Sample) {}
+    fn print_results(&self, results: &Results) {
+        *self.0.lock().unwrap() = Some(results.requests_dropped);
+    }
+}
+
 fn try_run(
     addr: SocketAddr,
     trace: &Path,
@@ -222,7 +235,7 @@ fn try_run(
     connections: usize,
     pipeline: usize,
     extra: &str,
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
     let toml = format!(
         r#"
         [general]
@@ -257,13 +270,15 @@ fn try_run(
     std::fs::write(&path, toml).unwrap();
     let config = Config::load(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
+    let dropped = Arc::new(Mutex::new(None));
     run_benchmark_full(
         config,
         None,
-        create_formatter(OutputFormat::Quiet, ColorMode::Never),
+        Box::new(CaptureDropped(Arc::clone(&dropped))),
         Arc::new(AtomicBool::new(true)),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(*dropped.lock().unwrap())
 }
 
 fn key(id: u64) -> String {
@@ -360,9 +375,9 @@ fn hot_key_gets_spread_over_connections() {
     });
 }
 
-/// `rate_limit` paces rows: 100 rows at 200 per second arrive over about half
-/// a second (390 ms measured, the limiter's starting allowance included),
-/// where unpaced they arrive within a few milliseconds (7 ms measured).
+/// `rate_limit` paces rows from the start: 100 rows at 200 per second arrive
+/// over about 495 ms, where unpaced they arrive within a few milliseconds, and
+/// the pre-start limiter restart does not count as dropped requests.
 #[test]
 fn rate_limit_paces_rows() {
     isolated("rate_limit_paces_rows", || {
@@ -370,7 +385,9 @@ fn rate_limit_paces_rows() {
         let server = Server::new(Duration::ZERO);
         let addr = server.spawn();
         let trace = write_trace("rate", &rows);
-        run(addr, &trace, 1, "rate_limit = 200");
+        let dropped = try_run(addr, &trace, 1, 1, 1, "rate_limit = 200")
+            .unwrap()
+            .expect("results were printed");
         std::fs::remove_file(&trace).unwrap();
 
         let cmds = server.workload();
@@ -381,6 +398,10 @@ fn rate_limit_paces_rows() {
             "100 rows at 200/s arrived over {span:?}"
         );
         assert!(span < Duration::from_secs(5), "arrived over {span:?}");
+        assert_eq!(
+            dropped, 0,
+            "pre-start limiter restart counted {dropped} dropped requests"
+        );
     });
 }
 
