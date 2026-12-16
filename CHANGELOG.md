@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.1.0 was tagged but its .deb and .rpm packages and its GitHub release were never published.
   v0.1.1 carries the same fix and is the first 0.1 release with published packages.
 - CI: `Test (ubuntu-latest)` failed intermittently with `io_uring_setup(2): Cannot allocate memory`.
-  Kernels without 68477e4c562e return that when no contiguous 2 MiB block is free for a ring. The
+  Kernels without 68477e4c562e return that when no contiguous 4 MiB block is free for a ring. The
   job now builds the tests, drops the file cache and compacts memory before it runs them.
 
 ### Security

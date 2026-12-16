@@ -73,19 +73,20 @@ jobs:
       # and the runner's limit is 8 MiB. Tests run in parallel, so the limit is
       # lifted, in the same shell as the tests.
       #
-      # The build leaves memory full of file cache. A ring at those defaults
-      # needs a contiguous 2 MiB block, and on kernels without 68477e4c562e
-      # ("io_uring/memmap: fix non-compound alloc fallback with memcg
-      # accounting") io_uring_setup returns ENOMEM when there is none, however
-      # much memory is free. So build first, then drop the cache and compact
-      # memory. Remove this once the runner's kernel has that commit.
+      # The build leaves memory full of file cache. At ringline's defaults
+      # (32-byte CQEs, 517 pages) the ring region needs a contiguous 4 MiB
+      # (order 10) block, and on kernels without 68477e4c562e ("io_uring/memmap:
+      # fix non-compound alloc fallback with memcg accounting") io_uring_setup
+      # returns ENOMEM when there is none, however much memory is free. So
+      # build first, then drop the cache and compact memory. Remove this once
+      # the runner's kernel has that commit.
       # docs/journal/2026-12-15-ring-setup-enomem.md has the evidence.
       - run: |
           cargo test --all --no-run
           if [ "$RUNNER_OS" = Linux ]; then
             sudo prlimit --pid $$ --memlock=unlimited:unlimited
             sync
-            sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
+            sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches && if [ -w /proc/sys/vm/compact_memory ]; then echo 1 > /proc/sys/vm/compact_memory; fi'
             uname -r
             cat /proc/buddyinfo
           fi
