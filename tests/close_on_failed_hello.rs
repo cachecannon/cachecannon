@@ -115,12 +115,16 @@ fn a_refused_hello_closes_the_connection() {
         create_formatter(OutputFormat::Quiet, ColorMode::Never),
         Arc::new(AtomicBool::new(true)),
     );
-    assert!(result.is_err(), "precheck should fail");
+    let err = result.expect_err("precheck should fail");
 
     let accepted = open.accepted.load(Ordering::SeqCst);
     let peak = open.peak.load(Ordering::SeqCst);
     // About 1.5 s at one attempt per 100 ms per connection.
-    assert!(accepted >= 10, "only {accepted} connections were attempted");
+    // The error tells a refused HELLO from a run that never started its workers.
+    assert!(
+        accepted >= 10,
+        "only {accepted} connections were attempted; the run returned: {err}"
+    );
     // Two configured connections, plus one each for a close the server has not
     // read yet when the next connect arrives.
     assert!(
