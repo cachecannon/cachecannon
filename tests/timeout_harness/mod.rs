@@ -18,8 +18,12 @@
 //! before the client stamped the unanswered request, and a client that closes
 //! at that request's deadline closes at least the timeout after the reply. A
 //! server thread that reads the request late shortens the time from the read
-//! but not this one. Measured from the read, one close on a loaded CI runner
-//! took 71 ms, under the 100 ms timeout.
+//! but not this one.
+//!
+//! With `answered` = 0, the floor does not detect an early close on a
+//! connection opened before the run starts: its last reply is to the `HELLO` or
+//! the precheck `PING`, and the wait for the start, about 300 ms, follows it.
+//! Connections opened later have no such wait.
 //!
 //! The run lasts until the server has recorded [`SAMPLES`] closes, so a slow
 //! host takes longer instead of recording fewer.
@@ -247,9 +251,10 @@ pub fn closes(answered: usize, reply_delay: Duration) -> Closes {
     collector.join().unwrap()
 }
 
-/// The connections closed at the deadline: none before it, and the median
-/// before the reconnect sleep would have added 100 ms. See the module docs and
-/// [`Close`] for what each is measured from.
+/// The connections closed at the deadline: none less than the timeout after the
+/// server's last reply, and the median before the reconnect sleep would have
+/// added 100 ms. See the module docs and [`Close`] for what each is measured
+/// from.
 pub fn assert_closed_at_the_deadline(closes: &Closes) {
     let Closes {
         closes,
@@ -273,12 +278,12 @@ pub fn assert_closed_at_the_deadline(closes: &Closes) {
         closes[0].since_reply
     );
     // The median is used so that one stalled close on a busy host does not fail
-    // the test. It is taken from the server's read, which a stalled server
-    // thread can only make smaller: the reply would not do, because the first
-    // connection of each worker waits after its `HELLO` and precheck for the run
-    // to start. Closed at the deadline, it is the timeout plus scheduling; left
-    // to the drop after the reconnect sleep, it is at least the timeout plus
-    // 100 ms, less however late the server read the request.
+    // the test. It is taken from the server's read, so it excludes the time the
+    // client takes to read the reply and send the next request. Closed at the
+    // deadline, it is the timeout plus scheduling; left to the drop after the
+    // reconnect sleep, it is at least the timeout plus 100 ms, less however late
+    // the server read the request. Such a close can pass this check if the
+    // median read is 50 ms or more after the client's stamp.
     let mut since_read: Vec<Duration> = closes.iter().map(|c| c.since_read).collect();
     since_read.sort();
     let median = since_read[since_read.len() / 2];
