@@ -390,11 +390,12 @@ each load- or store-priority connection runs one `BLOB.RDMA_GET` or
 buffer or writing from the registered value pool. `[dma] buffer_capacity`
 defaults to the largest object. Token counts, `get_nil` and the timing
 histograms mean what they mean over RESP; `bytes_rx` and `bytes_tx` count object
-bytes moved over the fabric. This path has not been run against the module yet;
-it is tested over libfabric's `tcp` provider against an in-process server that
-answers the module's control commands without moving bytes over the fabric.
-(`EXISTS` reporting 1 for a key written by `BLOB.TCP_SET` was verified over TCP
-against the real module; `BLOB.RDMA_SET` over EFA has not.)
+bytes moved over the fabric. This path has been verified against
+`valkey-large-object` in `Dram` mode over AWS EFA (`provider = "efa-direct"`,
+including `EXISTS` returning 1 for keys written by `BLOB.RDMA_SET`,
+`checksum = true`, and low `RLIMIT_MEMLOCK` failure handling, with 1 MiB
+objects); `[dma] module = "vdma"`, `valkey-large-object` `Tiered` mode,
+eviction, and larger object sizes have not yet been run against a real server.
 `docs/reference.md` "KV-Cache Replay Settings" has the details.
 
 ### Which LMCache connector this matches

@@ -436,9 +436,9 @@ transfer's reply and has one registered receive buffer per connection
 (`connection.pipeline_depth = 1` is required), so `client = "lmcache"` would
 run a request's GETs serially on one connection and overstate load times.
 Lookup connections send the same `EXISTS` pipeline on the DMA connection's RESP
-control channel (the lookup relies on the module's keys answering `EXISTS` like
-any other key: that was verified over TCP, where keys written by `BLOB.TCP_SET`
-answer `EXISTS` 1, but not over `BLOB.RDMA_SET` / EFA) and skip
+control channel (core `EXISTS` returning 1 for the module's keys is verified
+against `valkey-large-object` for keys written by both `BLOB.TCP_SET` and
+`BLOB.RDMA_SET`) and skip
 registering a receive buffer. Each load- or store-priority connection runs one
 transfer at a time: each GET is the module's RDMA read (`BLOB.RDMA_GET`, or
 `DMA.GET` with `[dma] module = "vdma"`) into the connection's registered
@@ -471,10 +471,11 @@ it in `kv_requests_failed`, drops the connection, records the disconnect
 reason, and waits 100 ms before reconnecting. Failed TCP connects and DMA
 handshakes count as connect failures for failing stranded queued work, as over
 RESP. A receive-buffer registration failure (for example because `RLIMIT_MEMLOCK`
-is too low) ends the run with an error rather than retrying. The DMA path has not been run
-against the module yet: it is tested only over libfabric's `tcp` provider
-against an in-process server that answers the module's control commands without
-moving bytes over the fabric.
+is too low) ends the run with an error rather than retrying. Against a real
+server, this path has been verified with `valkey-large-object` in `Dram` mode
+over AWS EFA (`provider = "efa-direct"`, 1 MiB objects, `checksum = true`, and
+low `RLIMIT_MEMLOCK` failure handling); `[dma] module = "vdma"`, `Tiered` mode,
+eviction, and larger object sizes remain untested against a real server.
 
 Rejected at config load: protocols other than `resp`, `resp3` and `dma`;
 `protocol = "dma"` with `client = "lmcache"` (the default; requires
