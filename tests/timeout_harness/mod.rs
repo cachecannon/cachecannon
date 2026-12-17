@@ -4,11 +4,22 @@
 //!
 //! A request timeout closes the connection when the deadline passes, before
 //! the task's 100 ms reconnect sleep, and not before the deadline. The server
-//! answers the precheck `PING`, and the first `answered` other commands on each
-//! connection after `reply_delay`, and records how long after its first
-//! unanswered request the client's FIN arrived. A client that left the close
-//! to the drop after the sleep would take the timeout plus 100 ms; one that
-//! closed without waiting for the deadline would take less than the timeout.
+//! answers `HELLO`, the precheck `PING`, and the first `answered` other
+//! commands on each connection after `reply_delay`, and leaves the rest
+//! unanswered. A client that left the close to the drop after the sleep would
+//! take the timeout plus 100 ms; one that closed without waiting for the
+//! deadline would take less than the timeout.
+//!
+//! The floor is measured from the server's last reply before the first
+//! unanswered request, not from the server's read of that request. With
+//! pipeline depth 1 the client sends a request only after reading the previous
+//! reply, and the run uses `protocol = "resp3"`, so every connection starts
+//! with a `HELLO 3` the client waits for. The last reply was therefore written
+//! before the client stamped the unanswered request, and a client that closes
+//! at that request's deadline closes at least the timeout after the reply. A
+//! server thread that reads the request late shortens the time from the read
+//! but not this one. Measured from the read, one close on a loaded CI runner
+//! took 71 ms, under the 100 ms timeout.
 //!
 //! The run lasts until the server has recorded [`SAMPLES`] closes, so a slow
 //! host takes longer instead of recording fewer.
@@ -54,15 +65,33 @@ fn sleep_in_steps(delay: Duration) {
     }
 }
 
-/// Answer `PING` with `+PONG`, and the first `answered` other commands after
-/// `reply_delay` (`GET` with a miss, anything else with `+OK`). Returns the
-/// time from the first unanswered command to EOF, or `None` if every command
-/// was answered.
-fn serve(stream: TcpStream, answered: usize, reply_delay: Duration) -> Option<Duration> {
+/// One connection closed with a request unanswered.
+#[derive(Debug, Clone, Copy)]
+pub struct Close {
+    /// From the server's last reply before the first unanswered request to
+    /// EOF. The client stamped the request after this reply arrived, so a
+    /// client that closes at the request's deadline makes this at least the
+    /// timeout, however late the server reads the request.
+    since_reply: Duration,
+    /// From the server's read of the first unanswered request to EOF. The read
+    /// is after the client's stamp, by the send, the loopback and the server
+    /// thread's wake-up, so this is less than the time from the client's
+    /// stamp, and a stalled read makes it smaller, never larger.
+    since_read: Duration,
+}
+
+/// Answer `HELLO` with `+OK`, `PING` with `+PONG`, and the first `answered`
+/// other commands after `reply_delay` (`GET` with a RESP3 null, anything else
+/// with `+OK`). Returns the [`Close`] for the first unanswered command, or
+/// `None` if every command was answered.
+fn serve(stream: TcpStream, answered: usize, reply_delay: Duration) -> Option<Close> {
     use std::io::Write;
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
-    let mut first_unanswered = None;
+    // Stamped before each reply is written, so never after the client read it.
+    let mut last_reply = None;
+    // The last reply and the read time of the first unanswered command.
+    let mut first_unanswered: Option<(Instant, Instant)> = None;
     let mut others = 0;
     while let Some(header) = read_line(&mut reader) {
         let Ok(n) = std::str::from_utf8(header.get(1..)?)
@@ -82,33 +111,37 @@ fn serve(stream: TcpStream, answered: usize, reply_delay: Duration) -> Option<Du
                 name = arg.to_ascii_uppercase();
             }
         }
-        let reply: &[u8] = if name == b"PING" {
+        let reply: &[u8] = if name == b"HELLO" {
+            b"+OK\r\n"
+        } else if name == b"PING" {
             b"+PONG\r\n"
         } else if others < answered {
             others += 1;
             sleep_in_steps(reply_delay);
-            if name == b"GET" {
-                b"$-1\r\n"
-            } else {
-                b"+OK\r\n"
-            }
+            if name == b"GET" { b"_\r\n" } else { b"+OK\r\n" }
         } else {
             b""
         };
         if !reply.is_empty() {
+            last_reply = Some(Instant::now());
             if writer.write_all(reply).is_err() {
                 break;
             }
         } else if first_unanswered.is_none() {
-            first_unanswered = Some(Instant::now());
+            let reply = last_reply.expect("the client sends HELLO 3 and waits for the reply first");
+            first_unanswered = Some((reply, Instant::now()));
         }
     }
-    first_unanswered.map(|t| t.elapsed())
+    let closed = Instant::now();
+    first_unanswered.map(|(reply, read)| Close {
+        since_reply: closed - reply,
+        since_read: closed - read,
+    })
 }
 
 /// Serve each connection on its own thread, and send what [`serve`] returns
 /// for it to `closes`.
-fn spawn(closes: Sender<Option<Duration>>, answered: usize, reply_delay: Duration) -> SocketAddr {
+fn spawn(closes: Sender<Option<Close>>, answered: usize, reply_delay: Duration) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -125,27 +158,28 @@ fn spawn(closes: Sender<Option<Duration>>, answered: usize, reply_delay: Duratio
 
 /// The closes recorded by a run.
 pub struct Closes {
-    /// Each connection's time from first unanswered request to FIN, sorted.
-    times: Vec<Duration>,
+    /// One per connection closed with a request unanswered, sorted by
+    /// `since_reply`.
+    closes: Vec<Close>,
     /// Connections that ended without sending an unanswered request.
     without_sample: usize,
 }
 
 /// Receive until [`SAMPLES`] closes are recorded or [`TIME_LIMIT`] passes.
-fn collect(closes: &Receiver<Option<Duration>>) -> Closes {
+fn collect(rx: &Receiver<Option<Close>>) -> Closes {
     let start = Instant::now();
-    let mut times = Vec::new();
+    let mut closes = Vec::new();
     let mut without_sample = 0;
-    while times.len() < SAMPLES {
-        match closes.recv_timeout(TIME_LIMIT.saturating_sub(start.elapsed())) {
-            Ok(Some(time)) => times.push(time),
+    while closes.len() < SAMPLES {
+        match rx.recv_timeout(TIME_LIMIT.saturating_sub(start.elapsed())) {
+            Ok(Some(close)) => closes.push(close),
             Ok(None) => without_sample += 1,
             Err(_) => break,
         }
     }
-    times.sort();
+    closes.sort_by_key(|c| c.since_reply);
     Closes {
-        times,
+        closes,
         without_sample,
     }
 }
@@ -167,7 +201,7 @@ pub fn closes(answered: usize, reply_delay: Duration) -> Closes {
 
         [target]
         endpoints = ["{addr}"]
-        protocol = "resp"
+        protocol = "resp3"
 
         [connection]
         connections = {CONNECTIONS}
@@ -214,10 +248,11 @@ pub fn closes(answered: usize, reply_delay: Duration) -> Closes {
 }
 
 /// The connections closed at the deadline: none before it, and the median
-/// before the reconnect sleep would have added 100 ms.
+/// before the reconnect sleep would have added 100 ms. See the module docs and
+/// [`Close`] for what each is measured from.
 pub fn assert_closed_at_the_deadline(closes: &Closes) {
     let Closes {
-        times: closes,
+        closes,
         without_sample,
     } = closes;
     assert!(
@@ -226,19 +261,27 @@ pub fn assert_closed_at_the_deadline(closes: &Closes) {
          ended before an unanswered request: {closes:?}",
         closes.len()
     );
-    // The server stamps a request when it reads it, after the client stamped
-    // it, so a close at the deadline is at least the timeout less the time from
-    // the client's stamp to the server's read (send, loopback, thread
-    // wake-up), allowed 25 ms here.
+    // No allowance: the reply was stamped before it was written, the client
+    // stamped the request after reading it, and the client closes no earlier
+    // than the timeout after its stamp, all on one monotonic clock. A client
+    // that closed at the deadline of the request the reply answered would
+    // measure the timeout less `reply_delay`.
     assert!(
-        closes[0] + Duration::from_millis(25) >= REQUEST_TIMEOUT,
-        "a connection closed {:?} after its first unanswered request, before the {REQUEST_TIMEOUT:?} timeout: {closes:?}",
-        closes[0]
+        closes[0].since_reply >= REQUEST_TIMEOUT,
+        "a connection closed {:?} after the last reply before its first unanswered request, \
+         before the {REQUEST_TIMEOUT:?} timeout: {closes:?}",
+        closes[0].since_reply
     );
     // The median is used so that one stalled close on a busy host does not fail
-    // the test. Closed at the deadline, it is the timeout plus scheduling; left to
-    // the drop after the reconnect sleep, it is at least the timeout plus 100 ms.
-    let median = closes[closes.len() / 2];
+    // the test. It is taken from the server's read, which a stalled server
+    // thread can only make smaller: the reply would not do, because the first
+    // connection of each worker waits after its `HELLO` and precheck for the run
+    // to start. Closed at the deadline, it is the timeout plus scheduling; left
+    // to the drop after the reconnect sleep, it is at least the timeout plus
+    // 100 ms, less however late the server read the request.
+    let mut since_read: Vec<Duration> = closes.iter().map(|c| c.since_read).collect();
+    since_read.sort();
+    let median = since_read[since_read.len() / 2];
     assert!(
         median < REQUEST_TIMEOUT + RECONNECT_SLEEP / 2,
         "median time from first unanswered request to FIN was {median:?}: {closes:?}"
