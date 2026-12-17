@@ -6,9 +6,9 @@
 //!
 //! - Lookup connections run [`super::drive_lookup`] on the DMA connection's
 //!   RESP control channel ([`DmaClient::control`]), sending the same `EXISTS`
-//!   pipeline as over RESP; the lookup relies on the module's keys answering
-//!   `EXISTS` like any other key, which was verified over TCP (keys written by
-//!   `BLOB.TCP_SET` answer `EXISTS` 1), but not over `BLOB.RDMA_SET` / EFA.
+//!   pipeline as over RESP; core `EXISTS` answering 1 for keys written by the
+//!   module is verified against `valkey-large-object` over both TCP
+//!   (`BLOB.TCP_SET`) and EFA (`BLOB.RDMA_SET`).
 //!   They never issue GETs, so they skip registering a receive buffer.
 //! - Load-priority (`load_connections`) and store-priority (`store_connections`)
 //!   connections run [`super::drive_tasks`] through [`TaskTransport`], executing

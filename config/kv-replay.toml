@@ -56,5 +56,6 @@ format = "clean"
 # [dma] section as in config/largeobj.toml. Lookup connections send EXISTS on
 # the control channel without registering a receive buffer; each load- or
 # store-priority connection runs one GET or SET transfer at a time, with
-# `[dma] buffer_capacity` defaulting to the largest object. Not yet run against
-# the module.
+# `[dma] buffer_capacity` defaulting to the largest object. Verified against
+# valkey-large-object (Dram mode) over EFA; `[dma] module = "vdma"` and Tiered
+# mode have not yet been run against a real server.
