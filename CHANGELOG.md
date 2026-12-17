@@ -20,12 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   100 ms tick before starting. The limiter is now restarted right before replay starts, and its
   discarded pre-start accrual is excluded from the final `requests_dropped` count. v0.1.0 and
   v0.1.1 have this bug.
-- A plain `protocol = "dma"` workload now counts disconnects and backs off before reconnecting.
+- A `protocol = "dma"` workload now counts disconnects and backs off before reconnecting.
   Previously a server close, a request timeout or a failed transfer left every disconnect counter at
   0, and the task reconnected immediately. A server close now counts as `disconnects_eof`, a request
   timeout as `disconnects_timeout` and any other failed transfer as `disconnects_recv_error`, and the
-  task waits 100 ms before reconnecting, as `protocol = "resp"` already did. v0.1.0 and v0.1.1 have
-  this bug.
+  task waits 100 ms before reconnecting, as `protocol = "resp"` already did. Every release from
+  v0.0.31 through v0.1.1 has this bug.
 - The release's APT and YUM publish scripts ignored a failed download of the existing packages
   from S3, then built the index from the partial copy and uploaded it with `--delete`, which
   would remove the packages that were not downloaded from the repository. A failed download now
