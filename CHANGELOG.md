@@ -7,11 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-17
+
 ### Added
 - `Cargo.toml` declares `rust-version = "1.89"`, the version the README already states, so cargo
   refuses an older toolchain up front with a message naming the required one. CI checks the default
   build and `--features dma` on Rust 1.89.0, and now builds, lints and tests `--features dma` on
-  Linux.
+  Linux. (#305, #309)
 
 ### Fixed
 - `[workload.trace_replay]` with `rate_limit` and `warmup = "0s"` opened with an unpaced burst of
@@ -19,28 +21,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limiter was restarted at the zero-length warmup phase while replay waited for the runner's next
   100 ms tick before starting. The limiter is now restarted right before replay starts, and its
   discarded pre-start accrual is excluded from the final `requests_dropped` count. v0.1.0 and
-  v0.1.1 have this bug.
+  v0.1.1 have this bug. (#304, #309)
 - A `protocol = "dma"` workload now counts disconnects and backs off before reconnecting.
   Previously a server close, a request timeout or a failed transfer left every disconnect counter at
   0, and the task reconnected immediately. A server close now counts as `disconnects_eof`, a request
   timeout as `disconnects_timeout` and any other failed transfer as `disconnects_recv_error`, and the
   task waits 100 ms before reconnecting, as `protocol = "resp"` already did. Every release from
-  v0.0.31 through v0.1.1 has this bug.
+  v0.0.31 through v0.1.1 has this bug. (#298, #309)
 - The release's APT and YUM publish scripts ignored a failed download of the existing packages
   from S3, then built the index from the partial copy and uploaded it with `--delete`, which
   would remove the packages that were not downloaded from the repository. A failed download now
   stops the script before the upload. The scripts in every release from v0.0.1 through v0.1.1
-  have this bug.
+  have this bug. (#297, #300)
 - After a publish, the package CDN could keep serving the previous APT `dists/stable/Release` for
   much longer than 5 minutes, next to the new `Release.gpg`, so a client that fell back from
   `InRelease` to those two files got a signature that did not match. The publish scripts dropped
   the `max-age=300` header from `Release` and from both public key files when setting their
-  content type. The scripts in every release from v0.0.1 through v0.1.1 have this bug.
+  content type. The scripts in every release from v0.0.1 through v0.1.1 have this bug. (#301, #306)
 - The release workflow no longer has its "Invalidate CloudFront caches" step. No distribution IDs
-  were set in the v0.1.1 run, so it invalidated nothing.
+  were set in the v0.1.1 run, so it invalidated nothing. (#301, #306)
 - CI: `Test (ubuntu-latest)` failed intermittently with `io_uring_setup(2): Cannot allocate memory`.
   Kernels without 68477e4c562e return that when no contiguous 4 MiB block is free for a ring. The
-  job now builds the tests, drops the file cache and compacts memory before it runs them.
+  job now builds the tests, drops the file cache and compacts memory before it runs them. (#302, #309)
 
 ## [0.1.1] - 2026-12-14
 
