@@ -107,7 +107,8 @@ metriken-storage = { version = "0.3", default-features = false, features = ["con
 
 # TLS. rustls is not a direct dependency: `TlsClientConfig::from_rustls` takes
 # ringline's fork of it (ringline-tls), so the client config is built from the
-# re-export, `ringline::tls_config::rustls`, which also selects the ring provider.
+# re-export, `ringline::tls_config::rustls`, which selects the aws-lc-rs
+# provider (with X25519MLKEM768 preferred).
 webpki-roots = "1"
 
 # Request-level KV-cache traces, model geometry and the request-to-object
@@ -211,19 +212,19 @@ dendro = { version = "0.4", default-features = false }
 
 # Build against unreleased ringline main. Pinned to a commit so builds are
 # reproducible; drop this section once the next ringline release is on crates.io.
-# ringline main carries 0.7.0 pre-releases (0.7.0-alpha.191 at the pin below),
+# ringline main carries 0.7.0 pre-releases (0.7.0-alpha.288 at the pin below),
 # so the `ringline` requirement above must be `0.7.0-alpha.0`, which matches
 # every later pre-release, for this patch to apply: a `0.6.x` requirement does not
 # match a 0.7 pre-release, and cargo then builds a second ringline from
 # crates.io alongside the patched one the client crates use.
 [patch.crates-io]
-# 2ac73c0 is ringline main after #1022 (ringline 0.7.0-alpha.192,
-# ringline-memcache 0.7.2). It carries `Client::recv_ready` (#682) and
-# ringline-redis `ClientBuilder::get_command` / `set_command` (#674), which
-# `[resp] module` uses.
+# 837ccf2 is ringline main after #1126 (ringline 0.7.0-alpha.288,
+# ringline-memcache 0.7.2). It carries `Client::recv_ready` (#682),
+# ringline-redis `ClientBuilder::get_command` / `set_command` (#674) which
+# `[resp] module` uses, and switches TLS to aws-lc-rs with post-quantum KEX (#1106).
 # metriken-core declares `links`, so ringline and cachecannon must agree on one
 # metriken-core (0.3, from metriken 0.11.3 since ringline #649).
-ringline = { git = "https://github.com/ringline-rs/ringline", rev = "2ac73c0" }
-ringline-redis = { git = "https://github.com/ringline-rs/ringline", rev = "2ac73c0" }
-ringline-memcache = { git = "https://github.com/ringline-rs/ringline", rev = "2ac73c0" }
-ringline-ping = { git = "https://github.com/ringline-rs/ringline", rev = "2ac73c0" }
+ringline = { git = "https://github.com/ringline-rs/ringline", rev = "837ccf2" }
+ringline-redis = { git = "https://github.com/ringline-rs/ringline", rev = "837ccf2" }
+ringline-memcache = { git = "https://github.com/ringline-rs/ringline", rev = "837ccf2" }
+ringline-ping = { git = "https://github.com/ringline-rs/ringline", rev = "837ccf2" }

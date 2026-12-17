@@ -381,6 +381,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "aws-lc-rs"
+version = "1.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
+dependencies = [
+ "aws-lc-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "pkg-config",
+]
+
+[[package]]
 name = "axum"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -901,6 +923,12 @@ dependencies = [
  "libc",
  "objc2",
 ]
+
+[[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "either"
@@ -2340,8 +2368,8 @@ dependencies = [
 
 [[package]]
 name = "ringline"
-version = "0.7.0-alpha.192"
-source = "git+https://github.com/ringline-rs/ringline?rev=2ac73c0#2ac73c0050ce4a2dc179c327cfdf9384a79bce10"
+version = "0.7.0-alpha.288"
+source = "git+https://github.com/ringline-rs/ringline?rev=837ccf2#837ccf281677063e34f393dc22e88234bdfe6932"
 dependencies = [
  "bytes",
  "crossbeam-channel",
@@ -2360,7 +2388,7 @@ dependencies = [
 [[package]]
 name = "ringline-memcache"
 version = "0.7.2"
-source = "git+https://github.com/ringline-rs/ringline?rev=2ac73c0#2ac73c0050ce4a2dc179c327cfdf9384a79bce10"
+source = "git+https://github.com/ringline-rs/ringline?rev=837ccf2#837ccf281677063e34f393dc22e88234bdfe6932"
 dependencies = [
  "bytes",
  "histogram 0.11.5",
@@ -2374,7 +2402,7 @@ dependencies = [
 [[package]]
 name = "ringline-ping"
 version = "0.6.0"
-source = "git+https://github.com/ringline-rs/ringline?rev=2ac73c0#2ac73c0050ce4a2dc179c327cfdf9384a79bce10"
+source = "git+https://github.com/ringline-rs/ringline?rev=837ccf2#837ccf281677063e34f393dc22e88234bdfe6932"
 dependencies = [
  "histogram 0.11.5",
  "ping-proto",
@@ -2385,7 +2413,7 @@ dependencies = [
 [[package]]
 name = "ringline-redis"
 version = "0.7.0"
-source = "git+https://github.com/ringline-rs/ringline?rev=2ac73c0#2ac73c0050ce4a2dc179c327cfdf9384a79bce10"
+source = "git+https://github.com/ringline-rs/ringline?rev=837ccf2#837ccf281677063e34f393dc22e88234bdfe6932"
 dependencies = [
  "bytes",
  "histogram 0.11.5",
@@ -2402,6 +2430,7 @@ version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d4ee6564b812bee7374cdeaa60d019b6aee3709c2e3396452d8c3c09687a720"
 dependencies = [
+ "aws-lc-rs",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -2413,7 +2442,7 @@ dependencies = [
 [[package]]
 name = "ringline-tls-config"
 version = "0.1.0"
-source = "git+https://github.com/ringline-rs/ringline?rev=2ac73c0#2ac73c0050ce4a2dc179c327cfdf9384a79bce10"
+source = "git+https://github.com/ringline-rs/ringline?rev=837ccf2#837ccf281677063e34f393dc22e88234bdfe6932"
 dependencies = [
  "ringline-tls",
  "rustls-pki-types",
@@ -2469,6 +2498,7 @@ version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",

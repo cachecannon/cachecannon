@@ -42,9 +42,9 @@ pub struct General {
     #[serde(default)]
     pub ringline_diag: bool,
     /// Removed. It sized ringline's per-worker provided-buffer receive ring,
-    /// which ringline removed for TCP (ringline #716): on io_uring each
-    /// connection receives into its own buffer. Accepted as any value so
-    /// validation can reject it by name.
+    /// which ringline removed for TCP (ringline #716): each connection receives
+    /// into its own buffer. Accepted as any value so validation can reject it
+    /// by name.
     #[serde(default)]
     pub recv_ring_size: Option<serde::de::IgnoredAny>,
     /// Removed, with `recv_ring_size`: it set the size of each buffer in that
@@ -348,10 +348,12 @@ pub struct Workload {
     /// generator's CPU per request is lower than a client that uses the value
     /// would spend. With this on, RESP receives through ringline-redis `recv`,
     /// which holds the whole reply in contiguous memory, and the CRC is computed
-    /// over that. A reply larger than the connection's receive buffer (32 KiB
-    /// on io_uring) moves to a larger buffer, which copies the bytes already
-    /// received; otherwise only the CRC is added, on either backend. Memcache `recv` already assembles replies; it gets the
-    /// CRC. Bytes read are counted in `values_read_bytes`.
+    /// over that. Without TLS, a reply larger than the connection's 32 KiB
+    /// receive buffer moves to a larger buffer, which copies the bytes already
+    /// received; otherwise only the CRC is added. With TLS the buffer starts
+    /// at 4 KiB, and growing it can copy them too. Memcache `recv` already
+    /// assembles replies; it gets the CRC. Bytes read are counted in
+    /// `values_read_bytes`.
     /// See `docs/reference.md` "Reading values" for memory, timing and
     /// error-handling differences.
     #[serde(default)]
@@ -1174,9 +1176,8 @@ impl Config {
             if set {
                 return Err(ConfigError::Validation(format!(
                     "general.{key} was removed: it sized ringline's provided-buffer receive \
-                     ring, which ringline no longer has for TCP. On io_uring each connection \
-                     receives into its own buffer (32 KiB, larger for a larger reply). Remove \
-                     the key"
+                     ring, which ringline no longer has for TCP. Each connection receives into \
+                     its own buffer (32 KiB, larger for a larger reply). Remove the key"
                 )));
             }
         }
