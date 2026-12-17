@@ -20,14 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the run, and a receive-buffer registration failure (for example because `RLIMIT_MEMLOCK` is too
   low) stops the run with an error. Disconnects record disconnect reasons and back off before reconnecting, matching
   RESP. Outcomes, `requests_out` rows and `kv_*` metrics match the RESP path;
-  `bytes_rx`/`bytes_tx` count object bytes moved over the fabric. Not yet run against the module
-  (including whether the module's keys answer `EXISTS` as assumed): tested over libfabric's `tcp`
-  provider against an in-process server that answers the module's control commands without moving
-  bytes.
+  `bytes_rx`/`bytes_tx` count object bytes moved over the fabric. Verified against
+  `valkey-large-object` in `Dram` mode over AWS EFA (`provider = "efa-direct"`, including `EXISTS`
+  returning 1 for keys written by `BLOB.RDMA_SET`, 1 MiB objects, `checksum = true`, and low
+  `RLIMIT_MEMLOCK` failure handling); `[dma] module = "vdma"`, `Tiered` mode, eviction, and larger
+  object sizes remain untested against a real server.
 - `[workload.kv_replay]` works with `[resp] module = "largeobj"`. Config load refused it with
   "does not support [workload.kv_replay]". GETs and SETs are sent as `BLOB.TCP_GET` and
-  `BLOB.TCP_SET` under both `client` settings, and lookups send `EXISTS`. It has been tested
-  against an in-process server only, not against the module.
+  `BLOB.TCP_SET` under both `client` settings, and lookups send `EXISTS`. Verified over TCP against
+  `valkey-large-object` in `Dram` mode with 1 MiB objects (including `EXISTS` returning 1 for keys
+  written by `BLOB.TCP_SET`); `Tiered` mode, eviction, and larger object sizes remain untested.
 
 ### Fixed
 - `[workload.trace_replay]` with `rate_limit` and `warmup = "0s"` opened with an unpaced burst of
