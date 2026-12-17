@@ -74,6 +74,11 @@ pub struct Hooks {
     /// With `close_all_after_sets`: from then on accept connections and shut
     /// each down at once.
     pub drop_new_after_close_all: bool,
+    /// Answer `BLOB.RDMA_HELLO` with this fabric address (hex), and
+    /// `BLOB.RDMA_GET` and `BLOB.RDMA_SET` as the large-object module does,
+    /// with no RMA: a SET stores zeros of the length it names and a GET
+    /// reports the stored length without writing the client's buffer.
+    pub rdma_address: Option<String>,
 }
 
 #[derive(Default)]
@@ -180,6 +185,7 @@ fn read_line(reader: &mut impl BufRead) -> Option<Vec<u8>> {
 fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
+    let mut rdma_hello_done = false;
     while let Some(header) = read_line(&mut reader) {
         let n: usize = std::str::from_utf8(&header[1..]).unwrap().parse().unwrap();
         let mut args = Vec::with_capacity(n);
@@ -236,11 +242,86 @@ fn serve(stream: TcpStream, conn: usize, state: Arc<Mutex<State>>) {
                         None => b"$-1\r\n".to_vec(),
                     }
                 }
-                "SET" => {
+                "BLOB.RDMA_HELLO" => match st.hooks.rdma_address {
+                    Some(_) if args.len() != 2 => {
+                        b"-ERR wrong number of arguments for 'blob.rdma_hello' command\r\n".to_vec()
+                    }
+                    Some(_) if rdma_hello_done => {
+                        b"-ERR BLOB.RDMA_HELLO already sent on this connection\r\n".to_vec()
+                    }
+                    Some(ref address) => {
+                        rdma_hello_done = true;
+                        format!("*1\r\n${}\r\n{address}\r\n", address.len()).into_bytes()
+                    }
+                    None => b"-ERR unknown command\r\n".to_vec(),
+                },
+                "BLOB.RDMA_GET" if st.hooks.rdma_address.is_none() => {
+                    b"-ERR unknown command\r\n".to_vec()
+                }
+                "BLOB.RDMA_GET" if args.len() != 5 => {
+                    b"-ERR wrong number of arguments for 'blob.rdma_get' command\r\n".to_vec()
+                }
+                "BLOB.RDMA_GET" if !rdma_hello_done => {
+                    b"-ERR BLOB.RDMA_GET before BLOB.RDMA_HELLO\r\n".to_vec()
+                }
+                "BLOB.RDMA_GET" => {
+                    if let Some(capacity) = std::str::from_utf8(&args[4])
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        if st.hooks.delay_get.as_ref().is_some_and(|(k, _)| *k == key) {
+                            delay = st.hooks.delay_get.take().map(|(_, d)| d);
+                        }
+                        if st.hooks.close_on_get.as_ref() == Some(&key) {
+                            st.hooks.close_on_get = None;
+                            drop(st);
+                            let _ = writer.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
+                        match st.store.get(&key) {
+                            Some(v) if v.len() > capacity => {
+                                b"-ERR value larger than client receive buffer\r\n".to_vec()
+                            }
+                            Some(v) => format!("*2\r\n:{}\r\n:0\r\n", v.len()).into_bytes(),
+                            None => b"$-1\r\n".to_vec(),
+                        }
+                    } else {
+                        b"-ERR invalid capacity\r\n".to_vec()
+                    }
+                }
+                "BLOB.RDMA_SET" if st.hooks.rdma_address.is_none() => {
+                    b"-ERR unknown command\r\n".to_vec()
+                }
+                "BLOB.RDMA_SET" if args.len() != 6 => {
+                    b"-ERR wrong number of arguments for 'blob.rdma_set' command\r\n".to_vec()
+                }
+                "BLOB.RDMA_SET" if !rdma_hello_done => {
+                    b"-ERR BLOB.RDMA_SET before BLOB.RDMA_HELLO\r\n".to_vec()
+                }
+                "BLOB.RDMA_SET"
+                    if std::str::from_utf8(&args[2])
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .zip(
+                            std::str::from_utf8(&args[5])
+                                .ok()
+                                .and_then(|s| s.parse::<usize>().ok()),
+                        )
+                        .is_none_or(|(a, b)| a != b) =>
+                {
+                    b"-ERR BLOB.RDMA_SET lengths differ\r\n".to_vec()
+                }
+                "SET" | "BLOB.RDMA_SET" => {
                     if st.hooks.delay_set.as_ref().is_some_and(|(k, _)| *k == key) {
                         delay = st.hooks.delay_set.take().map(|(_, d)| d);
                     }
-                    st.store.insert(key, args[2].clone());
+                    let value = if cmd == "BLOB.RDMA_SET" {
+                        let len: usize = std::str::from_utf8(&args[2]).unwrap().parse().unwrap();
+                        vec![0u8; len]
+                    } else {
+                        args[2].clone()
+                    };
+                    st.store.insert(key, value);
                     st.sets += 1;
                     if st.hooks.close_after_sets.is_some_and(|(n, _)| n == st.sets) {
                         close = st.hooks.close_after_sets.take().map(|(_, d)| d);

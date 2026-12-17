@@ -20,8 +20,9 @@ use crate::metrics;
 use crate::worker::{
     CloseConn, DisconnectReason, InFlight, Phase, SharedWorkerState, check_resp_redirect_parsed,
     confirm_prefill_key, dispatcher, establish_connection, handed_to_new_owner,
-    max_routing_attempts, parse_resp_redirect, record_counters, recv_with_timeout,
-    resolve_tls_server_name, route_key, take_token, value_offset, wait_for_token, write_key,
+    max_routing_attempts, parse_resp_redirect, record_counters, record_disconnect_reason,
+    recv_with_timeout, resolve_tls_server_name, route_key, take_token, value_offset,
+    wait_for_token, write_key,
 };
 
 thread_local! {
@@ -234,6 +235,8 @@ pub(crate) async fn dma_connection_task(
         metrics::CONNECTIONS_ACTIVE.decrement();
         if let Err(reason) = reason {
             tracing::debug!(worker = worker_id, %endpoint, "disconnected: {reason:?}");
+            record_disconnect_reason(reason);
+            ringline::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -267,6 +270,9 @@ async fn run_transfers(
         let phase = state.task_state.shared.phase();
         if phase.should_stop() {
             return Ok(());
+        }
+        if !dma.is_alive() {
+            return Err(DisconnectReason::Eof);
         }
         // Precheck is the runner's connectivity gate and the connect already satisfied it. Issuing
         // traffic here would count operations against a phase that is not measuring any.
@@ -505,7 +511,10 @@ async fn run_transfers(
         // failure may be the fabric or the control channel An error reply means the server answered
         // though, so it shouldn't disconnect the client.
         if failed && !is_error_response {
-            return Err(DisconnectReason::RecvError);
+            return Err(match &outcome {
+                Err(Error::Resp(ringline_redis::Error::ConnectionClosed)) => DisconnectReason::Eof,
+                _ => DisconnectReason::RecvError,
+            });
         }
     }
 }

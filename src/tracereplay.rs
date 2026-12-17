@@ -278,7 +278,7 @@ impl TraceReplay {
         self.started.store(true, Ordering::Release);
     }
 
-    fn started(&self) -> bool {
+    pub(crate) fn started(&self) -> bool {
         self.started.load(Ordering::Acquire)
     }
 

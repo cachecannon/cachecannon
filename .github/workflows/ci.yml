@@ -68,13 +68,90 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # ubuntu-latest (kernel 6.17) charges each worker's io_uring rings, about
-      # 2.5 MiB at ringline's defaults, to RLIMIT_MEMLOCK summed over the user's
-      # processes, and the runner's limit is 8 MiB. Tests run in parallel, so
-      # the limit is lifted, in the same shell as the tests.
+      # Linux 6.14 to 7.2 charge each worker's io_uring rings, about 2.5 MiB at
+      # ringline's defaults, to RLIMIT_MEMLOCK summed over the user's processes,
+      # and the runner's limit is 8 MiB. Tests run in parallel, so the limit is
+      # lifted, in the same shell as the tests.
+      #
+      # The build leaves memory full of file cache. At ringline's defaults
+      # (32-byte CQEs, 517 pages) the ring region needs a contiguous 4 MiB
+      # (order 10) block, and on kernels without 68477e4c562e ("io_uring/memmap:
+      # fix non-compound alloc fallback with memcg accounting") io_uring_setup
+      # returns ENOMEM when there is none, however much memory is free. So
+      # build first, then drop the cache and compact memory. Remove this once
+      # the runner's kernel has that commit.
+      # docs/journal/2026-12-15-ring-setup-enomem.md has the evidence.
       - run: |
-          if [ "$RUNNER_OS" = Linux ]; then sudo prlimit --pid $$ --memlock=unlimited:unlimited; fi
+          cargo test --all --no-run
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo prlimit --pid $$ --memlock=unlimited:unlimited
+            sync
+            sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches && if [ -w /proc/sys/vm/compact_memory ]; then echo 1 > /proc/sys/vm/compact_memory; fi'
+            uname -r
+            cat /proc/buddyinfo
+          fi
           cargo test --all
+
+  # The `dma` feature needs libfabric, so the jobs above do not build it. The
+  # tests use libfabric's `tcp` provider and need no EFA hardware.
+  test-dma:
+    name: Test (dma)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - id: libfabric
+        run: |
+          # Drop the unused Chrome apt source so a mid-publish index mismatch
+          # cannot fail `apt-get update`; see integration.yml (`valkey-tls`).
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
+                     /etc/apt/sources.list.d/google-chrome.sources
+          sudo apt-get update
+          sudo apt-get install -y libfabric-dev libclang-dev pkg-config
+          version="$(pkg-config --modversion libfabric)"
+          echo "libfabric ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: libfabric-${{ steps.libfabric.outputs.version }}
+      - run: cargo clippy --locked --all-targets --features dma -- -D warnings
+      # See the `test` job for the memlock limit and for why the build comes
+      # before dropping the cache and compacting memory.
+      - run: |
+          tests=(--locked --features dma --lib --test dma_fabric --test dma_linkage --test kv_replay)
+          cargo test "${tests[@]}" --no-run
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          sync
+          sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches && if [ -w /proc/sys/vm/compact_memory ]; then echo 1 > /proc/sys/vm/compact_memory; fi'
+          uname -r
+          cat /proc/buddyinfo
+          cargo test "${tests[@]}"
+
+  # The oldest toolchain `rust-version` in Cargo.toml and the README promise.
+  # Change all three together. The `search` feature is not checked.
+  msrv:
+    name: Check (Rust 1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - id: libfabric
+        run: |
+          # Drop the unused Chrome apt source; see the note in `test-dma`.
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
+                     /etc/apt/sources.list.d/google-chrome.sources
+          sudo apt-get update
+          sudo apt-get install -y libfabric-dev libclang-dev pkg-config
+          version="$(pkg-config --modversion libfabric)"
+          echo "libfabric ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: libfabric-${{ steps.libfabric.outputs.version }}
+      - run: cargo check --locked --all-targets
+      - run: cargo check --locked --all-targets --features dma
 
   test-release:
     name: Test (release)
