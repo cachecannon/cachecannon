@@ -35,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `valkey-large-object` in `Dram` mode with 1 MiB objects (including `EXISTS` returning 1 for keys
   written by `BLOB.TCP_SET`); `Tiered` mode, eviction, and larger object sizes remain untested.
 
+### Changed
+- Updated the `[patch.crates-io]` ringline pin from `2ac73c0` (ringline 0.7.0-alpha.192) to
+  `837ccf2` (ringline 0.7.0-alpha.288; ringline-redis 0.7.0, ringline-memcache 0.7.2, ringline-ping
+  0.6.0). TLS now uses `aws-lc-rs` instead of `*ring*` (ringline-rs/ringline#1106), preferring the
+  post-quantum hybrid key exchange `X25519MLKEM768` (which grows the `ClientHello` past one
+  1,460-byte TCP segment) and falling back to `X25519` / P-256 / P-384 with peers that do not
+  support it.
+
 ### Fixed
 - `[workload.trace_replay]` with `rate_limit` and `warmup = "0s"` opened with an unpaced burst of
   at least 100 ms of `rate_limit` (up to one second under scheduling delay), because the rate
