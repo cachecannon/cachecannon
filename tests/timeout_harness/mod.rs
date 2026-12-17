@@ -23,7 +23,9 @@
 //! With `answered` = 0, the floor does not detect an early close on a
 //! connection opened before the run starts: its last reply is to the `HELLO` or
 //! the precheck `PING`, and the wait for the start, about 300 ms, follows it.
-//! Connections opened later have no such wait.
+//! Connections opened later have no such wait. With `answered` = 1 such a
+//! close falls on the answered request, so the server records no sample for
+//! that connection.
 //!
 //! The run lasts until the server has recorded [`SAMPLES`] closes, so a slow
 //! host takes longer instead of recording fewer.
@@ -39,7 +41,8 @@ use std::time::{Duration, Instant};
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
 const RECONNECT_SLEEP: Duration = Duration::from_millis(100);
 const CONNECTIONS: usize = 2;
-/// Closes to record. At most one per 250 ms per connection, so about 1.25 s.
+/// Closes to record. Each connection records one about every 200 ms, or
+/// 250 ms with a 50 ms reply delay, so 1 to 1.25 s.
 const SAMPLES: usize = 10;
 /// How long to wait for them, from before the run's startup. Startup fills a
 /// 1 GiB value pool, which takes several seconds in a debug build.
@@ -283,7 +286,7 @@ pub fn assert_closed_at_the_deadline(closes: &Closes) {
     // deadline, it is the timeout plus scheduling; left to the drop after the
     // reconnect sleep, it is at least the timeout plus 100 ms, less however late
     // the server read the request. Such a close can pass this check if the
-    // median read is 50 ms or more after the client's stamp.
+    // median read is more than 50 ms after the client's stamp.
     let mut since_read: Vec<Duration> = closes.iter().map(|c| c.since_read).collect();
     since_read.sort();
     let median = since_read[since_read.len() / 2];
