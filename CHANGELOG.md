@@ -38,10 +38,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Updated the `[patch.crates-io]` ringline pin from `2ac73c0` (ringline 0.7.0-alpha.192) to
   `837ccf2` (ringline 0.7.0-alpha.288; ringline-redis 0.7.0, ringline-memcache 0.7.2, ringline-ping
-  0.6.0). TLS now uses `aws-lc-rs` instead of `*ring*` (ringline-rs/ringline#1106), preferring the
-  post-quantum hybrid key exchange `X25519MLKEM768` (which grows the `ClientHello` past one
-  1,460-byte TCP segment) and falling back to `X25519` / P-256 / P-384 with peers that do not
-  support it.
+  0.6.0). The effect on cachecannon's latency and CPU was not measured.
+  - TLS uses `aws-lc-rs` instead of *ring* (ringline-rs/ringline#1106). The client offers the
+    post-quantum hybrid key exchange `X25519MLKEM768` first, then `X25519`, P-256 and P-384. The
+    `ClientHello` is about 1.2 KB larger and can exceed 1,460 bytes, the most one TCP segment holds
+    over IPv4 at a 1,500-byte MTU. It is 1,448 bytes for a full handshake with `tls_hostname` unset,
+    and more than 1,460 with a `tls_hostname` of four or more characters or when it resumes a TLS
+    1.3 session, because it then carries the session ticket.
+  - io_uring with TLS: a worker also submits its sends partway through a pass over its ready
+    connections, each time it has sealed 64 KiB of TLS records (ringline-rs/ringline#1081).
+    `ringline/ring{op="submit_mid_pass"}` counts these submits.
+  - mio (macOS, and Linux builds without io_uring): replies are no longer copied through an 8 KiB
+    buffer (ringline-rs/ringline#1026, ringline-rs/ringline#1028). A connection without TLS holds a
+    32 KiB receive buffer from its first receive, as on io_uring, instead of one that starts at
+    4 KiB.
+  - The `ringline/*` metrics in `/metrics` and the parquet snapshot changed.
+    `ringline/park_abandoned`, `ringline/park_diag` and `ringline/park_drain_us` are gone,
+    `ringline/send_admission` and `ringline/tls_zc_pool` are new, and `ringline/connections`,
+    `ringline/cqe_by_tag`, `ringline/ring` and `ringline/udp` gained or lost ops.
 
 ### Fixed
 - `[workload.trace_replay]` with `rate_limit` and `warmup = "0s"` opened with an unpaced burst of

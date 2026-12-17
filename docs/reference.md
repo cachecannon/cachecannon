@@ -30,8 +30,8 @@ cpu_list = "0-3"
 ringline_diag = false
 
 # `recv_ring_size` and `recv_buffer_size` were removed and are rejected: the
-# provided-buffer receive ring they sized is gone from ringline. On io_uring
-# each connection receives into its own buffer.
+# provided-buffer receive ring they sized is gone from ringline. Each
+# connection receives into its own buffer.
 
 # Seed for the per-connection RNGs that choose keys and commands. Unset draws
 # one from OS entropy, so separate processes send different key sequences; the
@@ -299,10 +299,10 @@ per-connection accumulator and returns the value as a slice of it, and then
 computes a CRC-32c over that slice. No copy is made beyond what the table
 lists.
 
-| Protocol and backend | Option off | Option on |
+| Protocol and connection | Option off | Option on |
 |----------------------|------------|-----------|
-| resp, resp3 on io_uring | the kernel receives into the connection's accumulator and the value is drained from it; no userspace copy | the kernel receives into the accumulator; a reply larger than its 32 KiB buffer moves to a larger buffer, copying at most the 32 KiB already received; then CRC-32c |
-| resp, resp3 on mio | each 8 KiB read copied into the accumulator and the value drained from it | same copy; the option adds the CRC-32c and holds the whole reply until it is parsed |
+| resp, resp3 without TLS (both backends) | the kernel receives into the connection's accumulator and the value is drained from it; no userspace copy | the kernel receives into the accumulator; a reply larger than its 32 KiB buffer moves to a larger buffer, copying at most the 32 KiB already received; then CRC-32c |
+| resp, resp3 with TLS (both backends) | each decrypted record is copied into the accumulator and the value is drained from it; when a receive ends partway through a record, the ciphertext received so far for it can also be moved within its buffer | same copies; the accumulator grows to hold the whole reply until it is parsed, which can copy the bytes already in it; then CRC-32c |
 | memcache, memcache-binary (both backends) | `recv` already assembles each reply in the accumulator | adds the CRC-32c over the returned slice |
 
 Each CRC is folded into a per-connection value passed to `black_box`, so the
@@ -317,7 +317,7 @@ Differences from the default path:
   latency of later replies on the same worker.
 - Client memory. `recv` holds each whole reply until it is parsed, so peak
   accumulator memory is up to connections × `pipeline_depth` × value size.
-  `recv_meta` holds about one read burst per connection, which on io_uring
+  `recv_meta` holds about one read burst per connection, which without TLS
   fits in the connection's 32 KiB receive buffer.
 - An unexpected reply type to a RESP GET is a per-request error and the
   connection stays open. With the option off it closes the connection, which

@@ -112,11 +112,11 @@ treatment.
 **Receive buffers are per connection (ringline #716).** ringline removed
 the shared TCP provided-buffer ring (ringline #716), and with it
 `general.recv_ring_size` and `general.recv_buffer_size`, which config load now
-rejects. On io_uring a connection holds a 32 KiB buffer (`recv_direct_region`)
-from its first receive, so receive memory grows with the connection count:
-10,000 connections hold about 313 MiB. A reply that does not fit borrows a
-buffer from a per-worker pool that keeps at most 16 MiB of free buffers
-(`recv_direct_pool_max`); `ringline/recv_direct{op="pool_allocated"}` counts the
+rejects. A connection without TLS holds a 32 KiB buffer (`recv_direct_region`)
+from its first receive, on both backends, so receive memory grows with the
+connection count: 10,000 connections hold about 313 MiB. A reply that does not
+fit borrows a buffer from a per-worker pool that keeps at most 16 MiB of free
+buffers (`recv_direct_pool_max`); `ringline/recv_direct{op="pool_allocated"}` counts the
 borrows the pool could not serve from a free buffer. cachecannon leaves both at
 ringline's defaults and exposes neither; measure before adding a key.
 

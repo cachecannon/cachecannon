@@ -1134,15 +1134,18 @@ Pinning is the main reason to set `threads` by hand: the count has to match the
 
 ### Receive buffers
 
-There is no receive ring to size. Each connection receives into its own buffer
-(32 KiB from its first receive on io_uring and on mio plaintext TCP). A reply
-that does not fit borrows a larger buffer from a per-worker pool, which keeps
-at most 16 MiB of free buffers for reuse. Neither size is configurable, and
-`general.recv_ring_size` and `general.recv_buffer_size`, which sized the shared
-ring earlier builds used, are rejected at config load.
+There is no receive ring to size. Each connection without TLS receives into its
+own buffer, 32 KiB from its first receive. A reply that does not fit borrows a
+larger buffer from a per-worker pool, which keeps at most 16 MiB of free buffers
+for reuse. A TLS connection does not use the pool: it holds a buffer for
+received ciphertext that starts at 32 KiB, and one for decrypted bytes that
+starts at 4 KiB. Both grow with larger replies. None of these sizes is
+configurable, and `general.recv_ring_size` and `general.recv_buffer_size`, which
+sized the shared ring earlier builds used, are rejected at config load.
 
-Receive memory therefore grows with the connection count: about 32 KiB per
-connection, or 313 MiB at 10,000 connections. With replies larger than 32 KiB,
+Receive memory therefore grows with the connection count: without TLS, about
+32 KiB per connection, or 313 MiB at 10,000 connections, and with TLS at least
+36 KiB per connection. Without TLS and with replies larger than 32 KiB,
 `ringline/recv_direct{op="pool_allocated"}` counts the large buffers the pool
 allocated instead of reusing a free one. A count that keeps rising through the
 run means a worker has more large replies in flight than 16 MiB of free buffers

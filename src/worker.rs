@@ -1738,8 +1738,7 @@ async fn resp_connection_task(state: Arc<SharedWorkerState>, endpoint_idx: usize
         ));
         // Zero-copy recv is not a builder toggle — it lives in the recv method:
         // the recv loop calls `client.recv_meta()`, which drains each value
-        // without materializing it (zero-copy on io_uring, streaming-drain on
-        // mio), or `client.recv()` under `workload.read_values`. `fire_*` is
+        // without assembling it, or `client.recv()` under `workload.read_values`. `fire_*` is
         // unchanged and metrics are identical (recorded by the `on_result`
         // callback above).
         // `[resp] module`: the module's command names for every GET and SET this client sends,
@@ -2451,10 +2450,7 @@ fn log_resp_recv_path_once(read_values: bool) {
                  checksummed (workload.read_values)"
             );
         } else {
-            tracing::info!(
-                "RESP recv: recv_meta — value bytes drained, never materialized \
-                 (zero-copy on io_uring, bounded streaming-drain on mio)"
-            );
+            tracing::info!("RESP recv: recv_meta — value bytes drained, never assembled");
         }
     });
 }
