@@ -74,6 +74,13 @@ tls = false
 # tls_cert_file = "client.crt"
 # tls_key_file = "client.key"
 
+# Key-exchange groups the client offers, in preference order. Names:
+# "x25519", "secp256r1", "secp384r1", "x25519mlkem768" (TLS 1.3 only). Unset
+# offers all four, x25519mlkem768 first. The server makes the final choice; to
+# fix the group, list only that one. The handshake fails if the server supports
+# none of the listed groups. Requires tls = true.
+# tls_key_exchange = ["x25519"]
+
 # Enable Valkey/Redis Cluster mode (see guide.md for details)
 cluster = false
 

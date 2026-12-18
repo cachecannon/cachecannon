@@ -1390,19 +1390,22 @@ pub(crate) fn check_node_counts(
 
 /// Build the rustls client config from the target's TLS settings.
 ///
-/// Two independent axes:
+/// Three independent settings:
 ///
 /// * **Server trust** (`tls_ca_file`) — which CAs verify the server. An
 ///   explicit CA file replaces the public roots rather than adding to them,
 ///   so a private CA is trusted and the public ones are not. This is what
 ///   `tls_verify = false` used to be the only workaround for, and unlike that
 ///   flag it still authenticates the server.
+/// * **Key exchange** (`tls_key_exchange`) — the groups offered, in order. Unset
+///   keeps the provider's default list.
 /// * **Client identity** (`tls_cert_file` + `tls_key_file`) — the certificate
 ///   presented for mutual TLS. Applied on both verification paths, so a
 ///   self-signed server and client auth can be used together.
 pub(crate) fn build_tls_client_config(
     target: &crate::config::Target,
 ) -> Result<rustls::ClientConfig, Box<dyn std::error::Error>> {
+    use crate::config::TlsKeyExchangeGroup;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -1438,10 +1441,31 @@ pub(crate) fn build_tls_client_config(
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
 
+    let wants_verifier = match &target.tls_key_exchange {
+        None => rustls::ClientConfig::builder(),
+        Some(groups) => {
+            use rustls::crypto::aws_lc_rs::{self, kx_group};
+            let kx_groups = groups
+                .iter()
+                .map(|g| match g {
+                    TlsKeyExchangeGroup::X25519 => kx_group::X25519,
+                    TlsKeyExchangeGroup::Secp256r1 => kx_group::SECP256R1,
+                    TlsKeyExchangeGroup::Secp384r1 => kx_group::SECP384R1,
+                    TlsKeyExchangeGroup::X25519MlKem768 => kx_group::X25519MLKEM768,
+                })
+                .collect();
+            let provider = rustls::crypto::CryptoProvider {
+                kx_groups,
+                ..aws_lc_rs::default_provider()
+            };
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+                .with_safe_default_protocol_versions()?
+        }
+    };
     let builder = if target.tls_verify {
-        rustls::ClientConfig::builder().with_root_certificates(root_store)
+        wants_verifier.with_root_certificates(root_store)
     } else {
-        rustls::ClientConfig::builder()
+        wants_verifier
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(NoCertificateVerification))
     };
@@ -2220,7 +2244,8 @@ mod tests {
 #[cfg(test)]
 mod tls_tests {
     use super::build_tls_client_config;
-    use crate::config::{Protocol, Target};
+    use crate::config::{Protocol, Target, TlsKeyExchangeGroup};
+    use ringline::tls_config::rustls;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -2234,6 +2259,7 @@ mod tls_tests {
             tls_ca_file: None,
             tls_cert_file: None,
             tls_key_file: None,
+            tls_key_exchange: None,
             cluster: false,
             auto_discovery: false,
         }
@@ -2247,7 +2273,7 @@ mod tls_tests {
     }
 
     /// Generate a self-signed cert+key with openssl. Returns None when openssl
-    /// is unavailable, so the suite still runs on a machine without it.
+    /// is unavailable; the caller decides whether to skip.
     fn gen_cert(dir: &Path) -> Option<(PathBuf, PathBuf)> {
         let crt = dir.join("c.crt");
         let key = dir.join("c.key");
@@ -2330,6 +2356,128 @@ mod tls_tests {
         // self-signed server and client auth can be used together.
         t.tls_verify = false;
         build_tls_client_config(&t).expect("client auth should apply with tls_verify = false");
+    }
+
+    const ALL_GROUPS: [(TlsKeyExchangeGroup, rustls::NamedGroup); 4] = [
+        (TlsKeyExchangeGroup::X25519, rustls::NamedGroup::X25519),
+        (
+            TlsKeyExchangeGroup::Secp256r1,
+            rustls::NamedGroup::secp256r1,
+        ),
+        (
+            TlsKeyExchangeGroup::Secp384r1,
+            rustls::NamedGroup::secp384r1,
+        ),
+        (
+            TlsKeyExchangeGroup::X25519MlKem768,
+            rustls::NamedGroup::X25519MLKEM768,
+        ),
+    ];
+
+    #[test]
+    fn key_exchange_groups_are_offered_in_the_configured_order() {
+        for verify in [true, false] {
+            let mut t = target();
+            t.tls_verify = verify;
+            t.tls_key_exchange = Some(ALL_GROUPS.iter().rev().map(|(g, _)| *g).collect());
+            let config = build_tls_client_config(&t).expect("config should build");
+            let names: Vec<_> = config
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect();
+            let expected: Vec<_> = ALL_GROUPS.iter().rev().map(|(_, n)| *n).collect();
+            assert_eq!(names, expected, "tls_verify = {verify}");
+
+            t.tls_key_exchange = None;
+            let unset = build_tls_client_config(&t).expect("config should build");
+            assert_eq!(
+                config.crypto_provider().cipher_suites,
+                unset.crypto_provider().cipher_suites,
+                "the key must not change the cipher suites"
+            );
+        }
+    }
+
+    /// Group negotiated between a client built from `t` and a server on the
+    /// default provider, which supports every group, limited to `version`.
+    fn negotiated_group(
+        t: &Target,
+        crt: &Path,
+        key: &Path,
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> rustls::NamedGroup {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(crt)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(key).unwrap();
+        let server_config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let client_config = build_tls_client_config(t).expect("client config should build");
+
+        let mut c = rustls::ClientConnection::new(
+            std::sync::Arc::new(client_config),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut s = rustls::ServerConnection::new(std::sync::Arc::new(server_config)).unwrap();
+        // A handshake takes at most a few flights each way; the bound turns a
+        // stall into a failure.
+        for _ in 0..10 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            let mut unread = buf.as_slice();
+            while !unread.is_empty() {
+                s.read_tls(&mut unread).unwrap();
+                s.process_new_packets().unwrap();
+            }
+            buf.clear();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            let mut unread = buf.as_slice();
+            while !unread.is_empty() {
+                c.read_tls(&mut unread).unwrap();
+                c.process_new_packets().unwrap();
+            }
+        }
+        assert!(
+            !c.is_handshaking() && !s.is_handshaking(),
+            "handshake did not complete"
+        );
+        c.negotiated_key_exchange_group().unwrap().name()
+    }
+
+    #[test]
+    fn key_exchange_groups_restrict_the_negotiated_group() {
+        let dir = tmpdir("kx-handshake");
+        let (crt, key) = gen_cert(&dir).expect("openssl is required for this test");
+        let mut t = target();
+        t.tls_verify = false;
+
+        assert_eq!(
+            negotiated_group(&t, &crt, &key, &rustls::version::TLS13),
+            rustls::NamedGroup::X25519MLKEM768,
+            "unset offers the default list, which negotiates X25519MLKEM768"
+        );
+
+        t.tls_key_exchange = Some(vec![TlsKeyExchangeGroup::X25519]);
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            assert_eq!(
+                negotiated_group(&t, &crt, &key, version),
+                rustls::NamedGroup::X25519,
+                "{version:?}"
+            );
+        }
     }
 
     #[test]

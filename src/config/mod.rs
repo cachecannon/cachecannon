@@ -135,6 +135,12 @@ pub struct Target {
     /// cannot read password-protected keys.
     #[serde(default)]
     pub tls_key_file: Option<PathBuf>,
+    /// Key-exchange groups the TLS client offers, in preference order. The
+    /// server makes the final choice. When unset the client offers all four,
+    /// `x25519mlkem768` first. The handshake fails if the server supports none
+    /// of the listed groups.
+    #[serde(default)]
+    pub tls_key_exchange: Option<Vec<TlsKeyExchangeGroup>>,
     /// Enable Valkey/Redis Cluster mode: discover topology via CLUSTER SLOTS
     /// and route by hash slot instead of ketama consistent hashing.
     #[serde(default)]
@@ -144,6 +150,32 @@ pub struct Target {
     /// lists. Requires a memcache protocol.
     #[serde(default)]
     pub auto_discovery: bool,
+}
+
+/// A TLS key-exchange group named in `tls_key_exchange`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub enum TlsKeyExchangeGroup {
+    #[serde(rename = "x25519")]
+    X25519,
+    #[serde(rename = "secp256r1")]
+    Secp256r1,
+    #[serde(rename = "secp384r1")]
+    Secp384r1,
+    /// TLS 1.3 only.
+    #[serde(rename = "x25519mlkem768")]
+    X25519MlKem768,
+}
+
+impl TlsKeyExchangeGroup {
+    /// The name accepted in the config file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::X25519 => "x25519",
+            Self::Secp256r1 => "secp256r1",
+            Self::Secp384r1 => "secp384r1",
+            Self::X25519MlKem768 => "x25519mlkem768",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -1212,6 +1244,27 @@ impl Config {
             return Err(ConfigError::Validation(
                 "tls_ca_file / tls_cert_file / tls_key_file require tls = true".to_string(),
             ));
+        }
+
+        if let Some(groups) = &self.target.tls_key_exchange {
+            if !self.target.tls {
+                return Err(ConfigError::Validation(
+                    "tls_key_exchange requires tls = true".to_string(),
+                ));
+            }
+            if groups.is_empty() {
+                return Err(ConfigError::Validation(
+                    "tls_key_exchange must list at least one group".to_string(),
+                ));
+            }
+            for (i, g) in groups.iter().enumerate() {
+                if groups[..i].contains(g) {
+                    return Err(ConfigError::Validation(format!(
+                        "tls_key_exchange lists {} more than once",
+                        g.name()
+                    )));
+                }
+            }
         }
 
         if self.target.protocol == Protocol::Dma {
@@ -2759,7 +2812,7 @@ mod color_mode_serde {
 
 #[cfg(test)]
 mod tls_config_tests {
-    use super::Config;
+    use super::{Config, TlsKeyExchangeGroup};
 
     /// Minimal valid document; individual tests append `[target]` keys.
     fn config_with_target(extra: &str) -> Result<Config, super::ConfigError> {
@@ -2814,6 +2867,68 @@ connections = 1
             "tls = true\ntls_ca_file = \"ca.pem\"\ntls_cert_file = \"c.crt\"\ntls_key_file = \"c.key\"",
         )
         .expect("a complete client-auth config should validate");
+    }
+
+    #[test]
+    fn key_exchange_groups_parse_in_order() {
+        let config = config_with_target(
+            "tls = true\ntls_key_exchange = [\"secp384r1\", \"x25519mlkem768\", \"x25519\", \"secp256r1\"]",
+        )
+        .expect("all four names should validate");
+        assert_eq!(
+            config.target.tls_key_exchange,
+            Some(vec![
+                TlsKeyExchangeGroup::Secp384r1,
+                TlsKeyExchangeGroup::X25519MlKem768,
+                TlsKeyExchangeGroup::X25519,
+                TlsKeyExchangeGroup::Secp256r1,
+            ])
+        );
+    }
+
+    #[test]
+    fn key_exchange_unset_is_none() {
+        let config = config_with_target("tls = true").unwrap();
+        assert_eq!(config.target.tls_key_exchange, None);
+    }
+
+    #[test]
+    fn key_exchange_unknown_name_lists_accepted_names() {
+        let doc = "[target]\nendpoints = [\"127.0.0.1:11211\"]\ntls = true\ntls_key_exchange = [\"x448\"]\n";
+        let err = toml::from_str::<Config>(doc).expect_err("unknown group must not parse");
+        let msg = err.to_string();
+        for name in ["x25519", "secp256r1", "secp384r1", "x25519mlkem768"] {
+            assert!(msg.contains(name), "error should list {name}: {msg}");
+        }
+    }
+
+    #[test]
+    fn key_exchange_empty_list_is_rejected() {
+        let err = config_with_target("tls = true\ntls_key_exchange = []")
+            .expect_err("an empty list must not validate");
+        assert!(format!("{err:?}").contains("at least one"), "{err:?}");
+    }
+
+    #[test]
+    fn key_exchange_repeated_name_is_rejected() {
+        // The error uses the name as written in the config, for every group.
+        for name in ["x25519", "secp256r1", "secp384r1", "x25519mlkem768"] {
+            let err = config_with_target(&format!(
+                "tls = true\ntls_key_exchange = [\"{name}\", \"{name}\"]"
+            ))
+            .expect_err("a repeated group must not validate");
+            assert!(
+                format!("{err:?}").contains(&format!("lists {name} more than once")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_exchange_without_tls_is_rejected() {
+        let err = config_with_target("tls_key_exchange = [\"x25519\"]")
+            .expect_err("tls_key_exchange without tls = true must not validate");
+        assert!(format!("{err:?}").contains("tls = true"), "{err:?}");
     }
 
     #[test]

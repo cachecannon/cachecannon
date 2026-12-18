@@ -388,6 +388,7 @@ fn load_base_config(args: &BenchArgs) -> Result<Config, Box<dyn std::error::Erro
                 tls_ca_file: None,
                 tls_cert_file: None,
                 tls_key_file: None,
+                tls_key_exchange: None,
                 cluster: false,
                 auto_discovery: false,
             },

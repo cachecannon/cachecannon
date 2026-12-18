@@ -17,6 +17,7 @@ protocol = "resp"         # "resp", "resp3", "memcache", "memcache-binary", "pin
 # tls = false             # Enable TLS encryption for connections
 # tls_hostname = "cache.example.com"  # Explicit SNI hostname (defaults to endpoint IP)
 # tls_verify = true       # Verify server certificate (set false for self-signed certs)
+# tls_key_exchange = ["x25519"]  # Key-exchange groups offered, in preference order (default: built-in list)
 # cluster = false         # Enable Valkey/Redis Cluster mode (topology discovery via CLUSTER SLOTS)
 
 [connection]

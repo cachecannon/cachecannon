@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `[target] tls_key_exchange` restricts and orders the TLS key-exchange groups the client offers,
+  for example `["x25519"]`. Since 0.2.0 the client offers `x25519mlkem768` first, and a server that
+  supports it can negotiate it where 0.1.x negotiated x25519. The server chooses among the offered
+  groups, so list a single group to fix the key exchange being measured. Accepted names are
+  `x25519`, `secp256r1`, `secp384r1` and `x25519mlkem768` (TLS 1.3 only). Config load rejects an
+  unknown name, an empty list, a repeated name, and the key without `tls = true`. Unset keeps the
+  0.2.0 behaviour.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
