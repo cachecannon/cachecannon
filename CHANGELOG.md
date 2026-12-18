@@ -7,11 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
 ### Added
-- `Cargo.toml` declares `rust-version = "1.89"`, the version the README already states, so cargo
-  refuses an older toolchain up front with a message naming the required one. CI checks the default
-  build and `--features dma` on Rust 1.89.0, and now builds, lints and tests `--features dma` on
-  Linux.
 - `[workload.kv_replay]` runs with `protocol = "dma"` (a `--features dma` build) against the Valkey
   large-object module (`[dma] module = "largeobj"`, default) or vdma (`module = "vdma"`). Config
   load requires `client = "vllm"` with `load_connections` and/or `store_connections` and refuses
@@ -22,23 +20,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BLOB.RDMA_GET`/`BLOB.RDMA_SET` (or `DMA.GET`/`DMA.SET`) at a time. `[dma] buffer_capacity`
   defaults to the largest object and is checked against it when the run starts; a smaller one fails
   the run, and a receive-buffer registration failure (for example because `RLIMIT_MEMLOCK` is too
-  low) stops the run with an error. Disconnects record disconnect reasons and back off before reconnecting, matching
-  RESP. Outcomes, `requests_out` rows and `kv_*` metrics match the RESP path;
+  low) stops the run with an error. Disconnects record disconnect reasons and back off before
+  reconnecting, matching RESP. Outcomes, `requests_out` rows and `kv_*` metrics match the RESP path;
   `bytes_rx`/`bytes_tx` count object bytes moved over the fabric. Verified against
   `valkey-large-object` in `Dram` mode over AWS EFA (`provider = "efa-direct"`, including `EXISTS`
   returning 1 for keys written by `BLOB.RDMA_SET`, 1 MiB objects, `checksum = true`, and low
   `RLIMIT_MEMLOCK` failure handling); `[dma] module = "vdma"`, `Tiered` mode, eviction, and larger
-  object sizes remain untested against a real server.
+  object sizes remain untested against a real server. The released .deb and .rpm packages are
+  built without `dma`; build from source with `--features dma` to use it. (#296)
 - `[workload.kv_replay]` works with `[resp] module = "largeobj"`. Config load refused it with
   "does not support [workload.kv_replay]". GETs and SETs are sent as `BLOB.TCP_GET` and
   `BLOB.TCP_SET` under both `client` settings, and lookups send `EXISTS`. Verified over TCP against
   `valkey-large-object` in `Dram` mode with 1 MiB objects (including `EXISTS` returning 1 for keys
-  written by `BLOB.TCP_SET`); `Tiered` mode, eviction, and larger object sizes remain untested.
+  written by `BLOB.TCP_SET`); `Tiered` mode, eviction, and larger object sizes remain
+  untested. (#294)
 
 ### Changed
 - Updated the `[patch.crates-io]` ringline pin from `2ac73c0` (ringline 0.7.0-alpha.192) to
   `837ccf2` (ringline 0.7.0-alpha.288; ringline-redis 0.7.0, ringline-memcache 0.7.2, ringline-ping
-  0.6.0). The effect on cachecannon's latency and CPU was not measured.
+  0.6.0). Measured against the previous pin on Linux io_uring with Valkey over plain TCP and TLS,
+  and on AWS EFA with `[workload.kv_replay]` over `protocol = "dma"`: correctness counts were
+  unchanged. Closed-loop worker CPU was about 1% higher over plain TCP and 2% higher over TLS,
+  outside the A-vs-A spread in every round. Over TLS, connections negotiate `X25519MLKEM768` in
+  place of `X25519` with a server that supports it, as the Valkey 8.1.1 tested did; a server that
+  does not still negotiates `X25519`. Over TLS, opening 1,024 connections took about 14% longer,
+  with Valkey spending about 60 µs more CPU per handshake, and the process took 21 to 27 ms longer
+  to open its first connection; the extra time comes before the first SYN, for a reason not yet
+  known. Rate-limited TLS GET p99 was 37% higher in pooled medians (186 against 136 µs). 6 rounds
+  could detect only a change of about 1.8× or more, so this is unresolved. Not measured: connection
+  opening over plain TCP, the mio backend (macOS, and Linux builds without io_uring) and Memcache.
+  (#312)
   - TLS uses `aws-lc-rs` instead of *ring* (ringline-rs/ringline#1106). The client offers the
     post-quantum hybrid key exchange `X25519MLKEM768` first, then `X25519`, P-256 and P-384. The
     `ClientHello` is about 1.2 KB larger and can exceed 1,460 bytes, the most one TCP segment holds
@@ -57,37 +68,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `ringline/send_admission` and `ringline/tls_zc_pool` are new, and `ringline/connections`,
     `ringline/cqe_by_tag`, `ringline/ring` and `ringline/udp` gained or lost ops.
 
+## [0.1.2] - 2026-12-17
+
+### Added
+- `Cargo.toml` declares `rust-version = "1.89"`, the version the README already states, so cargo
+  refuses an older toolchain up front with a message naming the required one. CI checks the default
+  build and `--features dma` on Rust 1.89.0, and now builds, lints and tests `--features dma` on
+  Linux. (#305, #309)
+
 ### Fixed
 - `[workload.trace_replay]` with `rate_limit` and `warmup = "0s"` opened with an unpaced burst of
   at least 100 ms of `rate_limit` (up to one second under scheduling delay), because the rate
   limiter was restarted at the zero-length warmup phase while replay waited for the runner's next
   100 ms tick before starting. The limiter is now restarted right before replay starts, and its
   discarded pre-start accrual is excluded from the final `requests_dropped` count. v0.1.0 and
-  v0.1.1 have this bug.
-- A plain `protocol = "dma"` workload now counts disconnects and backs off before reconnecting.
+  v0.1.1 have this bug. (#304, #309)
+- A `protocol = "dma"` workload now counts disconnects and backs off before reconnecting.
   Previously a server close, a request timeout or a failed transfer left every disconnect counter at
   0, and the task reconnected immediately. A server close now counts as `disconnects_eof`, a request
   timeout as `disconnects_timeout` and any other failed transfer as `disconnects_recv_error`, and the
-  task waits 100 ms before reconnecting, as `protocol = "resp"` and `[workload.kv_replay]` over DMA
-  already did.
-- The release workflow failed to sign .rpm packages on GitHub's Ubuntu 26.04 runners (RPM 6), so
-  v0.1.0 was tagged but its .deb and .rpm packages and its GitHub release were never published.
-  v0.1.1 carries the same fix and is the first 0.1 release with published packages.
+  task waits 100 ms before reconnecting, as `protocol = "resp"` already did. Every release from
+  v0.0.31 through v0.1.1 has this bug. (#298, #309)
 - The release's APT and YUM publish scripts ignored a failed download of the existing packages
   from S3, then built the index from the partial copy and uploaded it with `--delete`, which
   would remove the packages that were not downloaded from the repository. A failed download now
   stops the script before the upload. The scripts in every release from v0.0.1 through v0.1.1
-  have this bug.
-- CI: `Test (ubuntu-latest)` failed intermittently with `io_uring_setup(2): Cannot allocate memory`.
-  Kernels without 68477e4c562e return that when no contiguous 4 MiB block is free for a ring. The
-  job now builds the tests, drops the file cache and compacts memory before it runs them.
+  have this bug. (#297, #300)
 - After a publish, the package CDN could keep serving the previous APT `dists/stable/Release` for
   much longer than 5 minutes, next to the new `Release.gpg`, so a client that fell back from
   `InRelease` to those two files got a signature that did not match. The publish scripts dropped
   the `max-age=300` header from `Release` and from both public key files when setting their
-  content type. The scripts in every release from v0.0.1 through v0.1.1 have this bug.
+  content type. The scripts in every release from v0.0.1 through v0.1.1 have this bug. (#301, #306)
 - The release workflow no longer has its "Invalidate CloudFront caches" step. No distribution IDs
-  were set in the v0.1.1 run, so it invalidated nothing.
+  were set in the v0.1.1 run, so it invalidated nothing. (#301, #306)
+- CI: `Test (ubuntu-latest)` failed intermittently with `io_uring_setup(2): Cannot allocate memory`.
+  Kernels without 68477e4c562e return that when no contiguous 4 MiB block is free for a ring. The
+  job now builds the tests, drops the file cache and compacts memory before it runs them. (#302, #309)
+
+## [0.1.1] - 2026-12-14
+
+### Fixed
+- The release workflow failed to sign .rpm packages on GitHub's Ubuntu 26.04 runners (RPM 6), so
+  v0.1.0 was tagged but its .deb and .rpm packages and its GitHub release were never published.
+  Use this release in place of v0.1.0.
 
 ### Security
 - serde_json is updated from 1.0.150 to 1.0.157 for RUSTSEC-2026-0650 (stack overflow parsing a
