@@ -1,6 +1,6 @@
 [package]
 name = "cachecannon"
-version = "0.2.0"
+version = "0.3.0-alpha.0"
 authors = ["Brian Martin <brayniac@gmail.com>"]
 edition = "2024"
 rust-version = "1.89"
