@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   groups, so list a single group to fix the key exchange being measured. Accepted names are
   `x25519`, `secp256r1`, `secp384r1` and `x25519mlkem768` (TLS 1.3 only). Config load rejects an
   unknown name, an empty list, a repeated name, and the key without `tls = true`. Unset keeps the
-  0.2.0 behaviour.
+  0.2.0 behaviour. (#318)
 
 ## [0.2.0] - 2026-12-18
 
