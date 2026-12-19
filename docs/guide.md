@@ -1012,6 +1012,28 @@ handshake:
 
 TLS works with all protocols (RESP, Memcache, Ping) and with memcached auto discovery. Cluster mode does not work with TLS: discovery sends `CLUSTER SLOTS` over plain TCP. TLS adds some latency overhead from the TLS handshake and encryption, so enable it when your server requires it rather than for local benchmarking. On memcache SET, TLS also costs the zero-copy value path: encryption has to copy, so `SendGuard` no longer avoids a copy.
 
+### Key-exchange groups
+
+By default the client offers `x25519mlkem768`, `x25519`, `secp256r1` and
+`secp384r1`, in that order. `tls_key_exchange` replaces the offered list:
+
+```toml
+[target]
+tls = true
+tls_key_exchange = ["x25519"]
+```
+
+Those four names are the accepted ones. The list must not be empty or repeat a
+name, and it requires `tls = true`.
+
+The list order is the client's preference. The server makes the final choice
+and may pick a later entry, which can cost an extra round trip. To fix the
+group, list only that one. The handshake fails if the server supports none of
+the listed groups. `x25519mlkem768` works only with TLS 1.3, so listing it
+alone fails against a TLS 1.2 server. With TLS 1.2 and an ECDSA server
+certificate, also list the certificate's curve: against OpenSSL with a P-256
+certificate, `["x25519"]` fails and `["x25519", "secp256r1"]` works.
+
 ## Memcache Protocol Selection
 
 Cachecannon supports both Memcache protocol variants:
