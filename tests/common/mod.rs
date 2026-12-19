@@ -50,7 +50,14 @@ impl Server {
 
 /// Accept connections forever, serving each on its own thread.
 fn spawn(serve: impl Fn(TcpStream) + Clone + Send + 'static) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    spawn_on(TcpListener::bind("127.0.0.1:0").unwrap(), serve)
+}
+
+/// As [`spawn`], on a listener the caller bound.
+fn spawn_on(
+    listener: TcpListener,
+    serve: impl Fn(TcpStream) + Clone + Send + 'static,
+) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -248,14 +255,56 @@ pub fn assert_every_hit_read(protocol: &str, server: Server) {
 /// every SET as stored and every GET as a miss, and records when each SET
 /// arrived.
 pub fn spawn_set_recorder(protocol: &str) -> (SocketAddr, Arc<Mutex<Vec<Instant>>>) {
+    spawn_set_recorder_on(TcpListener::bind("127.0.0.1:0").unwrap(), protocol)
+}
+
+/// As [`spawn_set_recorder`], on a listener the caller bound.
+fn spawn_set_recorder_on(
+    listener: TcpListener,
+    protocol: &str,
+) -> (SocketAddr, Arc<Mutex<Vec<Instant>>>) {
     let sets = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&sets);
     let addr = match protocol {
-        "resp" => spawn(move |stream| record_resp(stream, &recorded)),
-        "memcache" => spawn(move |stream| record_memcache(stream, &recorded)),
+        "resp" => spawn_on(listener, move |stream| record_resp(stream, &recorded)),
+        "memcache" => spawn_on(listener, move |stream| record_memcache(stream, &recorded)),
         _ => unreachable!(),
     };
     (addr, sets)
+}
+
+/// Two SET recorders for `protocol` whose prefill queues for `keys` keys of
+/// the default length differ in size as much as 12 listening ports allow.
+/// Keys are routed to endpoints by a hash ring over the endpoint addresses,
+/// so two arbitrary ports split the keys about evenly and the smaller queue
+/// drains with only a few keys left in the other. The most uneven of the 66
+/// pairs of 12 ports left 7-23% of 4000 keys for after the drain in 60 runs.
+pub fn uneven_set_recorders(
+    protocol: &str,
+    keys: usize,
+) -> Vec<(SocketAddr, Arc<Mutex<Vec<Instant>>>)> {
+    let listeners: Vec<TcpListener> = (0..12)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    // The smaller queue's length, and the pair of listeners.
+    let mut best = (usize::MAX, 0, 0);
+    for i in 0..addrs.len() {
+        for j in i + 1..addrs.len() {
+            // 16 is the default key length.
+            let queues =
+                cachecannon::worker::build_endpoint_keys(keys, 16, &[addrs[i], addrs[j]], &None);
+            let smaller = queues[0].len().min(queues[1].len());
+            if smaller < best.0 {
+                best = (smaller, i, j);
+            }
+        }
+    }
+    let mut listeners: Vec<Option<TcpListener>> = listeners.into_iter().map(Some).collect();
+    [best.1, best.2]
+        .into_iter()
+        .map(|i| spawn_set_recorder_on(listeners[i].take().unwrap(), protocol))
+        .collect()
 }
 
 fn record_resp(stream: TcpStream, sets: &Mutex<Vec<Instant>>) {
@@ -361,6 +410,28 @@ pub fn pacing_and_stalls(times: &[Instant], stall: Duration) -> (Duration, usize
     (paced, stalls)
 }
 
+/// The rate of the SETs in `times`, which must be sorted, while the sender
+/// ran, and the time it was measured over. A gap longer than `stop` is taken
+/// as a stop of the test host and left out, with the `burst` gaps after it,
+/// in which a rate limiter sends what it held during the stop. The rate is
+/// the remaining gaps' count over their total time.
+pub fn rate_between_stops(times: &[Instant], stop: Duration, burst: usize) -> (f64, Duration) {
+    let mut counted = 0usize;
+    let mut time = Duration::ZERO;
+    let mut skip = 0usize;
+    for gap in times.windows(2).map(|pair| pair[1] - pair[0]) {
+        if gap > stop {
+            skip = burst;
+        } else if skip > 0 {
+            skip -= 1;
+        } else {
+            counted += 1;
+            time += gap;
+        }
+    }
+    (counted as f64 / time.as_secs_f64(), time)
+}
+
 /// Assert that a prefill of 8000 keys at 4000 per second kept at least about
 /// three quarters of its rate, outside stops of the test host. Time in gaps
 /// over 25 ms, 100 tokens at that rate, is left out of `paced`; at most 14
@@ -387,6 +458,20 @@ pub fn prefill_times_shaped(
     let servers: Vec<_> = (0..shape.endpoints)
         .map(|_| spawn_set_recorder(protocol))
         .collect();
+    prefill_times_on(protocol, &servers, shape, keys, rate)
+}
+
+/// Prefill `keys` keys at `rate` requests per second against `servers`, SET
+/// recorders for `protocol`, and return every SET's arrival time, sorted.
+/// `shape.endpoints` is ignored; there is one endpoint per server. Fails
+/// unless every key was written once.
+pub fn prefill_times_on(
+    protocol: &str,
+    servers: &[(SocketAddr, Arc<Mutex<Vec<Instant>>>)],
+    shape: Shape,
+    keys: usize,
+    rate: usize,
+) -> Vec<Instant> {
     let endpoints = servers
         .iter()
         .map(|(addr, _)| format!("\"{addr}\""))
@@ -445,7 +530,7 @@ pub fn prefill_times_shaped(
     )
     .unwrap();
     let mut times: Vec<Instant> = Vec::new();
-    for (_, sets) in &servers {
+    for (_, sets) in servers {
         times.extend(sets.lock().unwrap().iter().copied());
     }
     assert_eq!(times.len(), keys, "every key is written once by prefill");
