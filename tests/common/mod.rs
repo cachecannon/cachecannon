@@ -1,11 +1,12 @@
 //! Shared by the `read_values_*` and `prefill_rate_limit_*` tests: fake
 //! servers and short benchmark runs against them. `kv` is shared by
-//! `kv_replay.rs`.
+//! `kv_replay.rs`, and its `isolated` by `prefill_rate_limit_two_endpoints.rs`.
 //!
 //! The runner can be started once per process (`init_config_channel`), and the
 //! metrics it records are process-global, so each `read_values_*` run is its
 //! own test binary. `kv_replay.rs` runs each test in a child process instead
-//! (`kv::isolated`).
+//! (`kv::isolated`), and `prefill_rate_limit_two_endpoints.rs` runs each try
+//! of its prefill in one.
 
 // Each test binary uses part of this module.
 #![allow(dead_code)]
@@ -16,7 +17,7 @@ use cachecannon::metrics::{CACHE_HITS, CACHE_MISSES, GET_COUNT, VALUES_READ_BYTE
 use cachecannon::{ColorMode, Config, OutputFormat, create_formatter, run_benchmark_full};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,7 +51,14 @@ impl Server {
 
 /// Accept connections forever, serving each on its own thread.
 fn spawn(serve: impl Fn(TcpStream) + Clone + Send + 'static) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    spawn_on(TcpListener::bind("127.0.0.1:0").unwrap(), serve)
+}
+
+/// As [`spawn`], on a listener the caller bound.
+fn spawn_on(
+    listener: TcpListener,
+    serve: impl Fn(TcpStream) + Clone + Send + 'static,
+) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -248,14 +256,56 @@ pub fn assert_every_hit_read(protocol: &str, server: Server) {
 /// every SET as stored and every GET as a miss, and records when each SET
 /// arrived.
 pub fn spawn_set_recorder(protocol: &str) -> (SocketAddr, Arc<Mutex<Vec<Instant>>>) {
+    spawn_set_recorder_on(TcpListener::bind("127.0.0.1:0").unwrap(), protocol)
+}
+
+/// As [`spawn_set_recorder`], on a listener the caller bound.
+fn spawn_set_recorder_on(
+    listener: TcpListener,
+    protocol: &str,
+) -> (SocketAddr, Arc<Mutex<Vec<Instant>>>) {
     let sets = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&sets);
     let addr = match protocol {
-        "resp" => spawn(move |stream| record_resp(stream, &recorded)),
-        "memcache" => spawn(move |stream| record_memcache(stream, &recorded)),
+        "resp" => spawn_on(listener, move |stream| record_resp(stream, &recorded)),
+        "memcache" => spawn_on(listener, move |stream| record_memcache(stream, &recorded)),
         _ => unreachable!(),
     };
     (addr, sets)
+}
+
+/// Two SET recorders for `protocol` whose prefill queues for `keys` keys of
+/// the default length differ in size as much as 12 listening ports allow.
+/// Keys are routed to endpoints by a hash ring over the endpoint addresses,
+/// so two arbitrary ports split the keys about evenly and the smaller queue
+/// drains with only a few keys left in the other. This uses the most uneven of
+/// the 66 pairs of 12 ports.
+pub fn uneven_set_recorders(
+    protocol: &str,
+    keys: usize,
+) -> Vec<(SocketAddr, Arc<Mutex<Vec<Instant>>>)> {
+    let listeners: Vec<TcpListener> = (0..12)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    // The smaller queue's length, and the pair of listeners.
+    let mut best = (usize::MAX, 0, 0);
+    for i in 0..addrs.len() {
+        for j in i + 1..addrs.len() {
+            // 16 is the default key length.
+            let queues =
+                cachecannon::worker::build_endpoint_keys(keys, 16, &[addrs[i], addrs[j]], &None);
+            let smaller = queues[0].len().min(queues[1].len());
+            if smaller < best.0 {
+                best = (smaller, i, j);
+            }
+        }
+    }
+    let mut listeners: Vec<Option<TcpListener>> = listeners.into_iter().map(Some).collect();
+    [best.1, best.2]
+        .into_iter()
+        .map(|i| spawn_set_recorder_on(listeners[i].take().unwrap(), protocol))
+        .collect()
 }
 
 fn record_resp(stream: TcpStream, sets: &Mutex<Vec<Instant>>) {
@@ -361,6 +411,99 @@ pub fn pacing_and_stalls(times: &[Instant], stall: Duration) -> (Duration, usize
     (paced, stalls)
 }
 
+/// A thread in the test process that sleeps for 500 us at a time and records
+/// each sleep that overran by more than a given time. Such an overrun means
+/// other work on the host kept this thread from running. It usually stops the
+/// generator and the SET recorders too, but each thread can be stopped on its
+/// own.
+pub struct StopProbe {
+    done: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Vec<(Instant, Instant)>>,
+}
+
+impl StopProbe {
+    pub fn start(overrun: Duration) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                let nap = Duration::from_micros(500);
+                let mut stops = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    let start = Instant::now();
+                    std::thread::sleep(nap);
+                    let end = Instant::now();
+                    if end - start > nap + overrun {
+                        stops.push((start, end));
+                    }
+                }
+                stops
+            }
+        });
+        Self { done, thread }
+    }
+
+    /// Stop the probe and return the stops it saw, in order, each as the
+    /// start and the end of the sleep that overran.
+    pub fn finish(self) -> Vec<(Instant, Instant)> {
+        self.done.store(true, Ordering::Relaxed);
+        self.thread.join().unwrap()
+    }
+}
+
+/// For each gap between consecutive SETs in `times`, which must be sorted, the
+/// SETs counted (0 or 1) and the time measured, leaving out what stops of the
+/// host explain. `stops` are sorted, as [`StopProbe::finish`] returns them,
+/// and `unseen` is the longest stop the probe may not have recorded.
+///
+/// - A gap that no stop overlaps, and that is not in a burst, counts its SET
+///   and its time.
+/// - A gap that a stop overlaps counts no SET, and its time less the time
+///   stopped and less `slack`, which allows for the generator being stopped
+///   for longer than the probe saw.
+/// - The `burst` gaps after a stopped gap, in which a rate limiter sends what
+///   it held during the stop, count no SET. A burst gap longer than
+///   `unseen + slack` is not explained by a stop, and counts its time less
+///   `slack`.
+pub fn sets_between_stops(
+    times: &[Instant],
+    stops: &[(Instant, Instant)],
+    burst: usize,
+    unseen: Duration,
+    slack: Duration,
+) -> Vec<(usize, Duration)> {
+    let mut gaps = Vec::with_capacity(times.len().saturating_sub(1));
+    let mut skip = 0usize;
+    let mut next = 0usize;
+    for pair in times.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        // Stops that ended before this gap began cannot overlap a later gap.
+        while next < stops.len() && stops[next].1 <= from {
+            next += 1;
+        }
+        let stopped: Duration = stops[next..]
+            .iter()
+            .take_while(|(start, _)| *start < to)
+            .map(|(start, end)| (*end).min(to).saturating_duration_since((*start).max(from)))
+            .sum();
+        let gap = to - from;
+        if stopped > Duration::ZERO {
+            skip = burst;
+            gaps.push((0, gap.saturating_sub(stopped + slack)));
+        } else if skip > 0 {
+            skip -= 1;
+            if gap > unseen + slack {
+                gaps.push((0, gap - slack));
+            } else {
+                gaps.push((0, Duration::ZERO));
+            }
+        } else {
+            gaps.push((1, gap));
+        }
+    }
+    gaps
+}
+
 /// Assert that a prefill of 8000 keys at 4000 per second kept at least about
 /// three quarters of its rate, outside stops of the test host. Time in gaps
 /// over 25 ms, 100 tokens at that rate, is left out of `paced`; at most 14
@@ -387,6 +530,20 @@ pub fn prefill_times_shaped(
     let servers: Vec<_> = (0..shape.endpoints)
         .map(|_| spawn_set_recorder(protocol))
         .collect();
+    prefill_times_on(protocol, &servers, shape, keys, rate)
+}
+
+/// Prefill `keys` keys at `rate` requests per second against `servers`, SET
+/// recorders for `protocol`, and return every SET's arrival time, sorted.
+/// `shape.endpoints` is ignored; there is one endpoint per server. Fails
+/// unless every key was written once.
+pub fn prefill_times_on(
+    protocol: &str,
+    servers: &[(SocketAddr, Arc<Mutex<Vec<Instant>>>)],
+    shape: Shape,
+    keys: usize,
+    rate: usize,
+) -> Vec<Instant> {
     let endpoints = servers
         .iter()
         .map(|(addr, _)| format!("\"{addr}\""))
@@ -445,7 +602,7 @@ pub fn prefill_times_shaped(
     )
     .unwrap();
     let mut times: Vec<Instant> = Vec::new();
-    for (_, sets) in &servers {
+    for (_, sets) in servers {
         times.extend(sets.lock().unwrap().iter().copied());
     }
     assert_eq!(times.len(), keys, "every key is written once by prefill");
