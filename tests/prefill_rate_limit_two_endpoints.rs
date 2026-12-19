@@ -4,18 +4,19 @@
 //! take is also covered by the disjoint-workers tests.
 //!
 //! The pacer discards tokens beyond its hold, so a host that stops this
-//! process for longer lowers the rate. A probe thread records the stops, and
-//! `common::sets_between_stops` leaves out of each gap between SETs the time
-//! a stop covers, and leaves out the SETs of the stopped gap and of the next
-//! `hold` gaps, in which the connections send what the pacer held. The rest
-//! of those gaps' time is measured, so a pacer that pauses during a burst or
-//! across a stop still lowers the rate.
+//! process for longer lowers the rate. A probe thread records the stops.
+//! `common::sets_between_stops` takes the time a stop covers out of each gap
+//! between SETs, and does not count the SET that ends a stopped gap or those
+//! of the next `hold` gaps, in which the connections send what the pacer
+//! held. Among those gaps, one longer than a stop the probe can miss keeps
+//! its time, so a pacer that pauses across a stop or in the burst after one
+//! still lowers the rate.
 //!
 //! Each try runs in a child process (`common::kv::isolated`), because the
-//! runner starts once per process. A try in which the host left less than 100 ms of a window to
-//! measure is followed by another, up to `TRIES`, and each window's rate is
-//! taken over every try. The test fails if a window still has less than
-//! 100 ms measured after the last try.
+//! runner starts once per process. A try in which the host left less than
+//! 100 ms of a window to measure is followed by another, up to `TRIES`, and
+//! each window's rate is taken over every try. The test fails if a window
+//! still has less than 100 ms measured after the last try.
 //!
 //! A pipeline of 4 lets the connections send what the pacer held soon after a
 //! stop.
