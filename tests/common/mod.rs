@@ -1,11 +1,12 @@
 //! Shared by the `read_values_*` and `prefill_rate_limit_*` tests: fake
 //! servers and short benchmark runs against them. `kv` is shared by
-//! `kv_replay.rs`.
+//! `kv_replay.rs`, and its `isolated` by `prefill_rate_limit_two_endpoints.rs`.
 //!
 //! The runner can be started once per process (`init_config_channel`), and the
 //! metrics it records are process-global, so each `read_values_*` run is its
 //! own test binary. `kv_replay.rs` runs each test in a child process instead
-//! (`kv::isolated`).
+//! (`kv::isolated`), and `prefill_rate_limit_two_endpoints.rs` runs each try
+//! of its prefill in one.
 
 // Each test binary uses part of this module.
 #![allow(dead_code)]
@@ -411,9 +412,10 @@ pub fn pacing_and_stalls(times: &[Instant], stall: Duration) -> (Duration, usize
 }
 
 /// A thread in the test process that sleeps for 500 us at a time and records
-/// each sleep that overran by more than a given time. Such an overrun is a
-/// stop of the test process by other work on the host, which the generator
-/// and the SET recorders in this process share.
+/// each sleep that overran by more than a given time. Such an overrun means
+/// other work on the host kept this thread from running. It usually stops the
+/// generator and the SET recorders too, but each thread can be stopped on its
+/// own.
 pub struct StopProbe {
     done: Arc<AtomicBool>,
     thread: std::thread::JoinHandle<Vec<(Instant, Instant)>>,
@@ -449,18 +451,28 @@ impl StopProbe {
     }
 }
 
-/// The SETs in `times`, which must be sorted, that arrived while the test
-/// process ran, and the time they were measured over. A gap between SETs that
-/// overlaps one of `stops` (sorted, as [`StopProbe::finish`] returns them) is
-/// left out, with the `burst` gaps after it, in which a rate limiter sends
-/// what it held during the stop. The count is of the remaining gaps.
+/// For each gap between consecutive SETs in `times`, which must be sorted, the
+/// SETs counted (0 or 1) and the time measured, leaving out what stops of the
+/// host explain. `stops` are sorted, as [`StopProbe::finish`] returns them,
+/// and `unseen` is the longest stop the probe may not have recorded.
+///
+/// - A gap that no stop overlaps, and that is not in a burst, counts its SET
+///   and its time.
+/// - A gap that a stop overlaps counts no SET, and its time less the time
+///   stopped and less `slack`, which allows for the generator being stopped
+///   for longer than the probe saw.
+/// - The `burst` gaps after a stopped gap, in which a rate limiter sends what
+///   it held during the stop, count no SET. A burst gap longer than
+///   `unseen + slack` is not explained by a stop, and counts its time less
+///   `slack`.
 pub fn sets_between_stops(
     times: &[Instant],
     stops: &[(Instant, Instant)],
     burst: usize,
-) -> (usize, Duration) {
-    let mut counted = 0usize;
-    let mut time = Duration::ZERO;
+    unseen: Duration,
+    slack: Duration,
+) -> Vec<(usize, Duration)> {
+    let mut gaps = Vec::with_capacity(times.len().saturating_sub(1));
     let mut skip = 0usize;
     let mut next = 0usize;
     for pair in times.windows(2) {
@@ -469,16 +481,27 @@ pub fn sets_between_stops(
         while next < stops.len() && stops[next].1 <= from {
             next += 1;
         }
-        if next < stops.len() && stops[next].0 < to {
+        let stopped: Duration = stops[next..]
+            .iter()
+            .take_while(|(start, _)| *start < to)
+            .map(|(start, end)| (*end).min(to).saturating_duration_since((*start).max(from)))
+            .sum();
+        let gap = to - from;
+        if stopped > Duration::ZERO {
             skip = burst;
+            gaps.push((0, gap.saturating_sub(stopped + slack)));
         } else if skip > 0 {
             skip -= 1;
+            if gap > unseen + slack {
+                gaps.push((0, gap - slack));
+            } else {
+                gaps.push((0, Duration::ZERO));
+            }
         } else {
-            counted += 1;
-            time += to - from;
+            gaps.push((1, gap));
         }
     }
-    (counted, time)
+    gaps
 }
 
 /// Assert that a prefill of 8000 keys at 4000 per second kept at least about

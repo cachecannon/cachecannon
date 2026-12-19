@@ -857,7 +857,10 @@ pub fn load_config(toml: &str) -> Config {
 /// run one at a time
 /// because each allocates the 1 GiB value pool and the open-loop test
 /// measures timing.
-pub fn isolated(name: &str, body: impl FnOnce()) {
+///
+/// Returns `None` in the child, after `body` has run, and the child's standard
+/// output in the parent.
+pub fn isolated(name: &str, body: impl FnOnce()) -> Option<String> {
     const VAR: &str = "CACHECANNON_KV_TEST";
     // libtest runs each test on a thread named after it. A `name` that is
     // another test's exact name would otherwise run that test's body in the
@@ -870,7 +873,7 @@ pub fn isolated(name: &str, body: impl FnOnce()) {
     );
     if std::env::var(VAR).as_deref() == Ok(name) {
         body();
-        return;
+        return None;
     }
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -890,4 +893,5 @@ pub fn isolated(name: &str, body: impl FnOnce()) {
         stdout.contains("test result: ok. 1 passed"),
         "{name}: the child process did not run exactly one test\n{stdout}"
     );
+    Some(stdout.into_owned())
 }
