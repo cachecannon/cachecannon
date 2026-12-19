@@ -16,7 +16,7 @@ use cachecannon::metrics::{CACHE_HITS, CACHE_MISSES, GET_COUNT, VALUES_READ_BYTE
 use cachecannon::{ColorMode, Config, OutputFormat, create_formatter, run_benchmark_full};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -277,8 +277,8 @@ fn spawn_set_recorder_on(
 /// the default length differ in size as much as 12 listening ports allow.
 /// Keys are routed to endpoints by a hash ring over the endpoint addresses,
 /// so two arbitrary ports split the keys about evenly and the smaller queue
-/// drains with only a few keys left in the other. The most uneven of the 66
-/// pairs of 12 ports left 7-23% of 4000 keys for after the drain in 60 runs.
+/// drains with only a few keys left in the other. This uses the most uneven of
+/// the 66 pairs of 12 ports.
 pub fn uneven_set_recorders(
     protocol: &str,
     keys: usize,
@@ -410,26 +410,75 @@ pub fn pacing_and_stalls(times: &[Instant], stall: Duration) -> (Duration, usize
     (paced, stalls)
 }
 
-/// The rate of the SETs in `times`, which must be sorted, while the sender
-/// ran, and the time it was measured over. A gap longer than `stop` is taken
-/// as a stop of the test host and left out, with the `burst` gaps after it,
-/// in which a rate limiter sends what it held during the stop. The rate is
-/// the remaining gaps' count over their total time.
-pub fn rate_between_stops(times: &[Instant], stop: Duration, burst: usize) -> (f64, Duration) {
+/// A thread in the test process that sleeps for 500 us at a time and records
+/// each sleep that overran by more than a given time. Such an overrun is a
+/// stop of the test process by other work on the host, which the generator
+/// and the SET recorders in this process share.
+pub struct StopProbe {
+    done: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Vec<(Instant, Instant)>>,
+}
+
+impl StopProbe {
+    pub fn start(overrun: Duration) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                let nap = Duration::from_micros(500);
+                let mut stops = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    let start = Instant::now();
+                    std::thread::sleep(nap);
+                    let end = Instant::now();
+                    if end - start > nap + overrun {
+                        stops.push((start, end));
+                    }
+                }
+                stops
+            }
+        });
+        Self { done, thread }
+    }
+
+    /// Stop the probe and return the stops it saw, in order, each as the
+    /// start and the end of the sleep that overran.
+    pub fn finish(self) -> Vec<(Instant, Instant)> {
+        self.done.store(true, Ordering::Relaxed);
+        self.thread.join().unwrap()
+    }
+}
+
+/// The SETs in `times`, which must be sorted, that arrived while the test
+/// process ran, and the time they were measured over. A gap between SETs that
+/// overlaps one of `stops` (sorted, as [`StopProbe::finish`] returns them) is
+/// left out, with the `burst` gaps after it, in which a rate limiter sends
+/// what it held during the stop. The count is of the remaining gaps.
+pub fn sets_between_stops(
+    times: &[Instant],
+    stops: &[(Instant, Instant)],
+    burst: usize,
+) -> (usize, Duration) {
     let mut counted = 0usize;
     let mut time = Duration::ZERO;
     let mut skip = 0usize;
-    for gap in times.windows(2).map(|pair| pair[1] - pair[0]) {
-        if gap > stop {
+    let mut next = 0usize;
+    for pair in times.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        // Stops that ended before this gap began cannot overlap a later gap.
+        while next < stops.len() && stops[next].1 <= from {
+            next += 1;
+        }
+        if next < stops.len() && stops[next].0 < to {
             skip = burst;
         } else if skip > 0 {
             skip -= 1;
         } else {
             counted += 1;
-            time += gap;
+            time += to - from;
         }
     }
-    (counted as f64 / time.as_secs_f64(), time)
+    (counted, time)
 }
 
 /// Assert that a prefill of 8000 keys at 4000 per second kept at least about
