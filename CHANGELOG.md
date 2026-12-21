@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it 21 to 27 ms later than 0.1.x, and its entry gives the cause as unknown. The cause is a
   one-time initialization of the TLS library's random number generator, which now runs on a
   background thread from the start of the run. With `auto_discovery`, the discovery connection
-  can still wait for part of it. (#NNN)
+  can still wait for part of it. (#321)
 
 ## [0.2.0] - 2026-12-18
 
