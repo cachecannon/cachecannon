@@ -55,6 +55,12 @@ fn spawn(serve: impl Fn(TcpStream) + Clone + Send + 'static) -> SocketAddr {
 }
 
 /// As [`spawn`], on a listener the caller bound.
+///
+/// The sockets set `TCP_NODELAY`, because the servers write each reply on its
+/// own. With Nagle on, the second reply to a batch is held until the client
+/// acknowledges the first. The client sends nothing until it has room for
+/// another batch, so on Linux that ACK can wait for the delayed-ACK timer,
+/// about 40 ms.
 fn spawn_on(
     listener: TcpListener,
     serve: impl Fn(TcpStream) + Clone + Send + 'static,
@@ -62,6 +68,11 @@ fn spawn_on(
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            // macOS returns EINVAL if the client already reset the connection.
+            // Anything the client sent first is not served.
+            if stream.set_nodelay(true).is_err() {
+                continue;
+            }
             let serve = serve.clone();
             std::thread::spawn(move || serve(stream));
         }
@@ -276,10 +287,11 @@ fn spawn_set_recorder_on(
 
 /// Two SET recorders for `protocol` whose prefill queues for `keys` keys of
 /// the default length differ in size as much as 12 listening ports allow.
-/// Keys are routed to endpoints by a hash ring over the endpoint addresses,
-/// so two arbitrary ports split the keys about evenly and the smaller queue
-/// drains with only a few keys left in the other. This uses the most uneven of
-/// the 66 pairs of 12 ports.
+/// Keys are routed to endpoints by a hash ring over the endpoint addresses, so
+/// the split depends on the ports. For 4000 keys, over 3960 pairs of ports,
+/// the larger queue was longer than the smaller by 154 keys at the median and
+/// by under 14 in about 5% of pairs. This uses the most uneven of the 66 pairs
+/// of 12 ports, which differed by 450 to 774 keys in 60 draws.
 pub fn uneven_set_recorders(
     protocol: &str,
     keys: usize,
@@ -667,13 +679,6 @@ impl Replies {
         match pace {
             Pace::Serial(_) => Replies::Serial(writer),
             Pace::FromArrival(_) => {
-                // With Nagle on, a reply written while an earlier one is
-                // unacknowledged is held for the ACK, which the client
-                // delays when it has nothing to send. On Linux, at pipeline 4
-                // and batch 4 (then the default), the control read 650 ms p50
-                // queue wait with Nagle on and 6 ms with it off (one run
-                // each, no packet capture; attributed, not traced).
-                writer.set_nodelay(true).unwrap();
                 let (tx, rx) = std::sync::mpsc::channel::<(std::time::Instant, &'static [u8])>();
                 std::thread::spawn(move || {
                     for (at, reply) in rx {
