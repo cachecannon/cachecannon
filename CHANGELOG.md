@@ -17,14 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.2.0 behaviour. (#318)
 
 ### Fixed
-- With `tls = true`, the TLS library's one-time random-number-generator initialization (about
-  23 ms on Linux) no longer runs inside the first connection. Since 0.2.0 the first TLS
-  connection took 21 to 27 ms to open for this reason, as noted in the 0.2.0 entry; the
-  initialization is per process and every worker's first connection waited on it. The process
-  now primes the generator on a background thread at startup, so it overlaps the startup work
-  that follows (value pool, prefill queues, worker launch) and the first connection normally
-  finds it done. A connection that still gets there first performs the initialization itself,
-  as before, so nothing about connecting changes except the wait. Plain-TCP runs are unchanged.
+- With `tls = true`, a run opens its first connection about 18 ms sooner on Linux. 0.2.0 opened
+  it 21 to 27 ms later than 0.1.x, and its entry gives the cause as unknown. The cause is a
+  one-time initialization of the TLS library's random number generator, which now runs on a
+  background thread from the start of the run. With `auto_discovery`, the discovery connection
+  can still wait for part of it. (#NNN)
 
 ## [0.2.0] - 2026-12-18
 
