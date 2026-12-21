@@ -33,10 +33,12 @@ All figures below are the paper's, from the v1 HTML read on 2026-12-21. None
 was measured with cachecannon.
 
 - Blocks are 16 tokens, keyed by vLLM-style prefix-chained hashes (§3.3).
-- Policy results count accesses with unlimited capacity and no eviction (§4
-  introduction; Fig. 6, §4.4). §5 says the paper does not model transfer
-  cost, scheduling or a finite-capacity policy. LRU is named in the abstract
-  as a workload-agnostic baseline and is not evaluated.
+- Measurements assume unlimited capacity (§4 introduction). The policy
+  comparisons in Fig. 6 (§4.4) drop state only on an idle timer or at session
+  completion, and no capacity limit forces eviction. §5 says the paper does
+  not model transfer cost, scheduling or a finite-capacity policy. The
+  abstract names LRU as a policy current stores use, and the paper does not
+  evaluate it.
 - Reuse differs widely between workloads. In Qwen-Bailian To-B, 0.2% of unique
   blocks supply 80% of hits (§4.1). In Qwen-Bailian To-C, a 1-minute idle
   timer keeps 22% of within-session hits and a 5-minute timer keeps 73%
@@ -93,34 +95,39 @@ Valkey.
 
 Considered, in two parts:
 
-- A per-workload idle TTL, as the paper measured it: an expiry set on each SET
-  and refreshed on each hit.
+- A per-workload idle TTL: an expiry set on each SET and refreshed on each
+  hit. The paper does not define its idle timer, but A.6's "after five
+  minutes of inactivity" implies it resets on access.
 - A DEL, when a session ends, of the session's objects that no other session
   has read.
 
-Not built yet, because no trace `kv_replay` can run carries `session_id` until
-Decision 1 lands.
+Not built yet. No converter writes `session_id` until Decision 1 lands, and
+`kv_replay` does not read it. Sessions are needed to choose the TTL (the 90th
+percentile of within-session gaps) and to count within-session hits; the TTL
+itself is per workload.
 
 The idle TTL needs no server support: `SET ... EX` on write and `GETEX` or
 `EXPIRE` on hit, against Valkey with `maxmemory` set and an eviction policy.
-That measures whether the paper's unlimited-capacity gains survive eviction.
+That would measure whether the paper's unlimited-capacity gains survive eviction.
 cachecannon sends no TTL in any workload today. Under `[resp] module =
 "largeobj"` every SET is the three-argument `BLOB.TCP_SET`
-(`docs/reference.md`), so a TTL there would need a separate `EXPIRE`. Whether
-the module's RDMA commands or the `dma` modules honour a TTL has not been
-checked.
+(`docs/reference.md`), so a TTL there would need a separate `EXPIRE` on write and on each hit.
+Whether `BLOB.RDMA_SET` and vdma's `DMA.SET` take a TTL, and whether `EXPIRE`
+applies to their keys, has not been checked.
 
 The session-end DEL also needs no server support, but no trace marks session
 end. Qwen-Bailian has no end-of-session field. A converter can mark each
 session's last request, but in a two-hour sample that also marks sessions that
-were still open when the window ended. How the paper derives its completion
-signal (Appendix A.6) has not been checked.
+were still open when the window ended. The paper takes completion to be a
+session's final request in the trace (Appendix A.6), and does not discuss
+sessions cut off by its two-hour window.
 
 Reopen the idle TTL when a Qwen-Bailian trace converted under Decision 1
 replays with `session_id` set: measure per-workload idle TTL against eviction
-alone on Valkey with `maxmemory`. Reopen the session-end DEL when a target
-server supports session-scoped deletion, or when a converter marks session end
-in a way that separates sessions cut off by the trace window.
+alone on Valkey with `maxmemory`. Reopen the session-end DEL with the idle TTL:
+mark each session's last request as the paper does (A.6), and report
+separately the sessions whose last request falls within the largest idle TTL
+of the end of the window.
 
 If TTLs are added, run open loop at `speedup = 1`, or divide the TTL by
 `speedup`. A request is due at its trace time divided by `speedup`
