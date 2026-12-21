@@ -3,44 +3,50 @@
 - **Opened:** 2026-12-21
 - **Status:** OPEN. Plan only, nothing built. A converter from the Qwen-Bailian
   traces to the kvtrace request format is to be written in
-  pelikan-io/cachesim. Session-aware replay (a per-workload TTL, or a DEL of a
-  session's private objects when the session ends) is NO-GO for now, with the
-  reopen condition below.
+  pelikan-io/cachesim. Session-aware replay (a per-workload idle TTL, and a DEL
+  of a session's objects when it ends) is deferred until a converted trace
+  carries session ids; the conditions are below.
 
 ## Problem
 
 `[workload.kv_replay]` (`2026-10-12-kv-replay.md`) replays kvtrace request
 traces. At the pinned cachesim revision (`7fdb6de`, `Cargo.toml`) kvtrace has
 one converter, for the public Mooncake traces (`crates/kvtrace/src/mooncake.rs`).
-That converter writes `session_id` as null, and records
-`kvtrace.converter.session_id = "null"` in the footer. The replay does not read
-`session_id`: in `src/`, the field appears only where tests and the runner
-build a `Request` with `session_id: None`. So every workload `kv_replay` can
-run today comes from one public source with no session information.
+That converter writes `session_id` as null (`mooncake.rs:214`), and records
+`kvtrace.converter.session_id = "null"` in the footer (`mooncake.rs:358`). The
+replay does not read `session_id`: in `src/`, the field appears only in tests
+that build a `Request` with `session_id: None`. So the one converter kvtrace
+ships produces traces without sessions, and `kv_replay` would ignore a session
+id if one were present.
 
-"The Storage View Of KV Cache: Characterizing Cache Behavior Across LLM
+"The Storage View of KV Cache: Characterizing Cache Behavior Across LLM
 Workloads" (arXiv 2611.10178v1, November 2026) measures KV-block reuse,
 lifetime and footprint across 11 traces (15 workloads). It argues that three
-signals let a KV store manage retention without application knowledge: a
-workload id, a session id, and session completion. This entry records what
-of that applies to cachecannon.
+generic signals (a workload id, a session id, and session completion) help a
+KV store manage retention without application-specific semantics, and
+measures their value on traces. This entry records what of that applies to
+cachecannon.
 
 ## What the paper measured (given, not reproduced here)
 
-All figures below are the paper's. None was measured with cachecannon.
+All figures below are the paper's, from the v1 HTML read on 2026-12-21. None
+was measured with cachecannon.
 
 - Blocks are 16 tokens, keyed by vLLM-style prefix-chained hashes (§3.3).
-- Policy results come from counting accesses with unlimited capacity (Fig. 6,
-  §5). The paper does not model eviction under a capacity limit, transfer
-  cost or scheduling, and does not evaluate LRU.
+- Policy results count accesses with unlimited capacity and no eviction (§4
+  introduction; Fig. 6, §4.4). §5 says the paper does not model transfer
+  cost, scheduling or a finite-capacity policy. LRU is named in the abstract
+  as a workload-agnostic baseline and is not evaluated.
 - Reuse differs widely between workloads. In Qwen-Bailian To-B, 0.2% of unique
-  blocks supply 80% of hits. In Qwen-Bailian To-C, a 1-minute idle timer keeps
-  22% of within-session hits and a 5-minute timer keeps 73% (§4.1, §4.2).
+  blocks supply 80% of hits (§4.1). In Qwen-Bailian To-C, a 1-minute idle
+  timer keeps 22% of within-session hits and a 5-minute timer keeps 73%
+  (§4.2).
 - "22% more within-session hits" is one workload (Qwen To-C): a per-workload
-  idle TTL, set at the 90th percentile of within-session gaps, against one
-  shared 253 s TTL. "Up to 40% less dead state" is τ²-Airline under the same
-  comparison (Fig. 6a).
-- The authors release no code, simulator or processed traces.
+  idle timer, set at the 90th percentile of within-session gaps, against one
+  pooled 253 s timer. "Up to 40% less dead state" is τ²-Airline under the same
+  comparison (Fig. 6a, §4.4).
+- The paper links no code, simulator or processed traces, and does not say
+  whether it will.
 
 ## Decision 1: a Qwen-Bailian converter (GO, not started)
 
@@ -61,46 +67,63 @@ A converter in `crates/kvtrace` would map each record to a kvtrace request:
 
 Open before building:
 
-- Chunk size. LMCache's default chunk is 256 tokens. If `hash_ids` are
-  prefix-chained, a 256-token chunk is identified by the last of its 16 block
-  ids, which is how the paper regroups blocks (Appendix A.2). The README
-  calls the ids SipHash of a block and does not say whether the hash covers
-  the prefix. If it does not, equal ids do not mean equal prefixes, and the
-  converter must chain them itself.
+- Whether the ids are prefix-chained. The paper (§3.3) says the Qwen-Bailian
+  ids are prefix-chained 16-token blocks. The README describes a per-block
+  salted SipHash-2-4 and does not mention chaining. Check on the data that a
+  child turn's ids extend its parent's before relying on the paper. If they
+  are chained, a 256-token chunk (LMCache's default chunk size) is identified
+  by the last of its 16 block ids, which is how the paper regroups blocks
+  (Appendix A.2). If they are not, the converter must chain them.
 - The README's FAQ says the final input block's hash can differ from the
   expected value because the first output token replaces its padding, and
-  that a later turn's input lacks the `<think>` tokens of the previous
-  turn's output. The converter should count how often a turn's ids fail to
-  extend its parent's, before relying on within-session reuse.
+  that a later turn's input lacks the `<think>` and `</think>` tokens of the
+  previous turn's output. The converter should count how often a turn's ids
+  fail to extend its parent's.
 - Whether `chat_id` names a request or a conversation. The README example
   (`chat_id` 159, `parent_chat_id` 55) suggests a request, with the
   conversation reached through the parent chain. Check this on the data.
 
-Done when: the four files convert, the converter's tests pin the field
-mapping and the chunk regrouping, and `kv_replay` runs each converted trace
-to completion against Valkey.
+Done when: the four files convert; the converter's tests pin the field
+mapping, the session reconstruction and the chunk regrouping; cachecannon's
+kvtrace pin (`Cargo.toml`) moves to a cachesim revision that contains the
+converter; and `kv_replay` runs each converted trace to completion against
+Valkey.
 
-## Decision 2: session-aware replay (NO-GO for now)
+## Decision 2: session-aware replay (deferred)
 
-Considered: `kv_replay` sending a per-workload TTL on each SET, or a DEL of a
-session's objects that no other session has read, when the session ends.
+Considered, in two parts:
 
-Not built, for three reasons:
+- A per-workload idle TTL, as the paper measured it: an expiry set on each SET
+  and refreshed on each hit.
+- A DEL, when a session ends, of the session's objects that no other session
+  has read.
 
-- No server cachecannon drives acts on these signals beyond plain TTL and
-  DEL. The replay would measure the server's ordinary expiry and delete
-  paths, not a store that manages retention by session.
-- No trace marks session end. Qwen-Bailian has no end-of-session field. A
-  converter could mark a session's last request, but only by reading ahead in
-  the file.
-- The paper's gains are counted without capacity limits. Whether they hold
-  when a server evicts under memory pressure is the open question, and
-  answering it needs a server that implements the policy.
+Not built yet, because no trace `kv_replay` can run carries `session_id` until
+Decision 1 lands.
 
-Reopen when a target server supports a per-workload TTL or session-scoped
-deletion, or when a request asks to compare TTL-on-SET against eviction
-alone on one server.
+The idle TTL needs no server support: `SET ... EX` on write and `GETEX` or
+`EXPIRE` on hit, against Valkey with `maxmemory` set and an eviction policy.
+That measures whether the paper's unlimited-capacity gains survive eviction.
+cachecannon sends no TTL in any workload today. Under `[resp] module =
+"largeobj"` every SET is the three-argument `BLOB.TCP_SET`
+(`docs/reference.md`), so a TTL there would need a separate `EXPIRE`. Whether
+the module's RDMA commands or the `dma` modules honour a TTL has not been
+checked.
 
-If TTLs are added, run at `speedup = 1`. Replaying a two-hour trace at a
-higher speedup shrinks the 1 to 5 minute idle gaps that decide whether a
-session's state is still there.
+The session-end DEL also needs no server support, but no trace marks session
+end. Qwen-Bailian has no end-of-session field. A converter can mark each
+session's last request, but in a two-hour sample that also marks sessions that
+were still open when the window ended. How the paper derives its completion
+signal (Appendix A.6) has not been checked.
+
+Reopen the idle TTL when a Qwen-Bailian trace converted under Decision 1
+replays with `session_id` set: measure per-workload idle TTL against eviction
+alone on Valkey with `maxmemory`. Reopen the session-end DEL when a target
+server supports session-scoped deletion, or when a converter marks session end
+in a way that separates sessions cut off by the trace window.
+
+If TTLs are added, run open loop at `speedup = 1`, or divide the TTL by
+`speedup`. A request is due at its trace time divided by `speedup`
+(`src/kvreplay.rs`), so at speedup s a wall-clock TTL of T covers s × T of
+trace time. Closed loop (`speedup = 0`) ignores timestamps, so a TTL there has
+no relation to the trace's gaps.
