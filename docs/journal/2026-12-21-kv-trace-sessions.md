@@ -11,7 +11,8 @@
 
 `[workload.kv_replay]` (`2026-10-12-kv-replay.md`) replays kvtrace request
 traces. At the pinned cachesim revision (`7fdb6de`, `Cargo.toml`) kvtrace has
-one converter, for the public Mooncake traces (`crates/kvtrace/src/mooncake.rs`).
+one converter, for the public Mooncake traces
+(`crates/kvtrace/src/mooncake.rs`).
 That converter writes `session_id` as null (`mooncake.rs:214`), and records
 `kvtrace.converter.session_id = "null"` in the footer (`mooncake.rs:358`). The
 replay does not read `session_id`: in `src/`, the field appears only in tests
@@ -33,9 +34,11 @@ All figures below are the paper's, from the v1 HTML read on 2026-12-21. None
 was measured with cachecannon.
 
 - Blocks are 16 tokens, keyed by vLLM-style prefix-chained hashes (§3.3).
-- Measurements assume unlimited capacity (§4 introduction). The policy
-  comparisons in Fig. 6 (§4.4) drop state only on an idle timer or at session
-  completion, and no capacity limit forces eviction. §5 says the paper does
+- Measurements assume unlimited capacity (§4 introduction). Fig. 6
+  (§4.4) compares a per-workload idle TTL with one pooled TTL (6a), and idle
+  TTLs of 1, 5 and 30 minutes with reclamation at session completion (6b). It
+  also compares counting reuse per request with counting it per session (6c).
+  No panel imposes a capacity limit. §5 says the paper does
   not model transfer cost, scheduling or a finite-capacity policy. The
   abstract names LRU as a policy current stores use, and the paper does not
   evaluate it.
@@ -108,26 +111,27 @@ itself is per workload.
 
 The idle TTL needs no server support: `SET ... EX` on write and `GETEX` or
 `EXPIRE` on hit, against Valkey with `maxmemory` set and an eviction policy.
-That would measure whether the paper's unlimited-capacity gains survive eviction.
-cachecannon sends no TTL in any workload today. Under `[resp] module =
-"largeobj"` every SET is the three-argument `BLOB.TCP_SET`
-(`docs/reference.md`), so a TTL there would need a separate `EXPIRE` on write and on each hit.
-Whether `BLOB.RDMA_SET` and vdma's `DMA.SET` take a TTL, and whether `EXPIRE`
-applies to their keys, has not been checked.
+That would measure whether the paper's unlimited-capacity gains survive
+eviction. cachecannon sends no TTL in any workload today. Under `[resp] module
+= "largeobj"` every SET is the three-argument `BLOB.TCP_SET`
+(`docs/reference.md`), so a TTL there would need a separate `EXPIRE` on write
+and on each hit. Whether `BLOB.RDMA_SET` and vdma's `DMA.SET` take a TTL, and
+whether `EXPIRE` applies to their keys, has not been checked.
 
 The session-end DEL also needs no server support, but no trace marks session
 end. Qwen-Bailian has no end-of-session field. A converter can mark each
 session's last request, but in a two-hour sample that also marks sessions that
-were still open when the window ended. The paper takes completion to be a
-session's final request in the trace (Appendix A.6), and does not discuss
-sessions cut off by its two-hour window.
+were still open when the window ended. The paper's analysis frees a session's
+blocks "at a session's final request" (Appendix A.6). It does not say how that
+request is identified in each trace, or how sessions still open at the end of
+its two-hour window are treated.
 
 Reopen the idle TTL when a Qwen-Bailian trace converted under Decision 1
 replays with `session_id` set: measure per-workload idle TTL against eviction
 alone on Valkey with `maxmemory`. Reopen the session-end DEL with the idle TTL:
-mark each session's last request as the paper does (A.6), and report
-separately the sessions whose last request falls within the largest idle TTL
-of the end of the window.
+mark each session's last request as A.6's analysis does, and report
+separately the sessions whose last request falls within that workload's
+idle TTL of the end of the window.
 
 If TTLs are added, run open loop at `speedup = 1`, or divide the TTL by
 `speedup`. A request is due at its trace time divided by `speedup`
