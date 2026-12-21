@@ -63,45 +63,32 @@ pub fn run_benchmark(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     run_benchmark_full(config, cpu_ids, formatter, running)
 }
 
-/// Prime the TLS provider's random number generator on a detached thread.
+/// Initialize the TLS provider's random number generator on a detached thread.
 ///
-/// The first `RAND_bytes` call in an aws-lc process initializes its CPU
-/// jitter entropy source exactly once, under a `CRYPTO_once`, and other
-/// threads that call `RAND_bytes` while it runs block on that once. On Linux
-/// that init measures about 23 ms, so every ringline worker's first TLS
-/// connection — which calls `RAND_bytes` while creating the rustls client
-/// — waits for it, and the first connect of the run is held that long. Only
-/// one worker does the work; the others block on the same once.
+/// The first `RAND_bytes` in the process seeds aws-lc's global generator from
+/// CPU jitter, under a `CRYPTO_once`, which takes about 23 ms on Linux. Without
+/// this thread the first TLS connection does that work, and any other worker
+/// that creates a connection meanwhile waits for it. A connection created while
+/// this thread is still initializing waits for the rest.
 ///
-/// Filling a few bytes here does that init once, per process, concurrently
-/// with the rest of startup (the value pool build and worker launch that
-/// follow dominate it). The call is idempotent, and a worker that arrives
-/// first performs the init itself with this thread waiting on the same once,
-/// so racing the workers is safe. A fill after the init costs microseconds.
-///
-/// The caller drops the handle: whether this thread or a worker wins the
-/// race does not change correctness, so there is nothing to join on. The
-/// handle is returned for tests, which join it to make the warmup
-/// deterministic.
-fn warm_tls_rng() -> Option<std::thread::JoinHandle<()>> {
+/// Returns the handle so a test can join it. `None` means the thread did not
+/// start, and the first connection does the initialization.
+fn warm_tls_rng(
+    rng: &'static dyn rustls::crypto::SecureRandom,
+) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tls-rng-warm".to_string())
-        .spawn(|| {
-            let provider = rustls::crypto::aws_lc_rs::default_provider();
+        .spawn(move || {
             let mut buf = [0u8; 32];
-            // A failure here is not acted on: the first connection performs
-            // the same init and surfaces any real error through the connect
-            // path. `default_provider()`'s `secure_random` is the same
-            // `SystemRandom` the connection config uses (including the one
-            // built for `tls_key_exchange`), so this primes the same state.
-            match provider.secure_random.fill(&mut buf) {
-                Ok(()) => tracing::debug!("TLS RNG primed off the critical path"),
-                Err(e) => tracing::debug!("TLS RNG warmup failed ({e:?})"),
+            // A failure is only logged: the first connection makes the same
+            // call and reports it.
+            match rng.fill(&mut buf) {
+                Ok(()) => tracing::debug!("TLS RNG initialized"),
+                Err(e) => tracing::debug!("TLS RNG initialization failed ({e:?})"),
             }
         })
+        .inspect_err(|e| tracing::debug!("TLS RNG thread did not start ({e})"))
         .ok()
-    // A spawn failure is not fatal: startup simply stays as it was, with the
-    // first TLS connection paying the init.
 }
 
 /// Run the full benchmark with the given configuration and pre-built
@@ -133,12 +120,10 @@ pub fn run_benchmark_full(
         "rng seed (set general.seed = {seed} to repeat this key sequence)"
     );
 
-    // Start the TLS RNG warmup before any startup work that takes time (the
-    // 1 GiB value pool fill, prefill/endpoint key queues, worker launch), so
-    // aws-lc's one-time entropy init overlaps them instead of the first TLS
-    // connection. See `warm_tls_rng`.
+    // Started before the work that takes time (the value pool fill, the prefill
+    // queues, the worker launch) so that it runs alongside it.
     if config.target.tls {
-        let _warmup = warm_tls_rng();
+        warm_tls_rng(rustls::crypto::aws_lc_rs::default_provider().secure_random);
     }
 
     // Refuse a connection count ringline's table cannot hold before any trace
@@ -2545,28 +2530,27 @@ mod tls_tests {
         );
     }
 
-    /// The warmup thread must reach the provider's secure-random seam
-    /// without panicking, and a later fill — the call the first TLS
-    /// connection makes — must succeed from a fresh provider handle: the
-    /// warmup primes process-global state, so one warm run serves every
-    /// provider handle and every thread for the life of the process.
+    /// Counts the bytes requested of it.
+    #[derive(Debug)]
+    struct CountingRng(std::sync::atomic::AtomicUsize);
+
+    impl rustls::crypto::SecureRandom for CountingRng {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+            self.0
+                .fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
     #[test]
-    fn warming_the_tls_rng_primes_the_state_connections_use() {
-        super::warm_tls_rng()
-            .expect("warmup thread spawns")
+    fn warm_tls_rng_draws_from_the_generator() {
+        static RNG: CountingRng = CountingRng(std::sync::atomic::AtomicUsize::new(0));
+        super::warm_tls_rng(&RNG)
+            .expect("the thread starts")
             .join()
-            .expect("warmup thread does not panic");
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        let mut buf = [0u8; 32];
-        provider
-            .secure_random
-            .fill(&mut buf)
-            .expect("fill after warmup succeeds");
-        // Warming twice is a no-op past the provider call, not an error.
-        super::warm_tls_rng()
-            .expect("second warmup thread spawns")
-            .join()
-            .expect("second warmup thread does not panic");
+            .expect("the thread does not panic");
+        let drawn = RNG.0.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(drawn > 0, "no bytes were requested");
     }
 }
 
