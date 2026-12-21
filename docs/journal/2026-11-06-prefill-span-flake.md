@@ -1,8 +1,9 @@
 # A paced prefill test's upper bound under host stalls
 
 - **Opened:** 2026-11-06
-- **Status:** OPEN — fix on `fix-prefill-span-flake`, not yet run on
-  `macos-latest`. The disjoint-worker tests now bound the time between SETs
+- **Status:** CLOSED — shipped in #276 (`193f3a8`). On `macos-latest` it has
+  failed once in 92 job executions since, against 5 in 60 CI runs before,
+  counted differently; see "After the merge". The disjoint-worker tests now bound the time between SETs
   with gaps over 25 ms left out, the number of those gaps, and the time they
   take. On fresh runs at 160 CPU spinners on one host, after every bound was
   set, it failed 0 of 40 healthy runs against 15 for the old bound, and 30 of
@@ -109,6 +110,30 @@ alongside 8 to 22 longer gaps, so an overloaded host slows the paced time as
 well as stopping it. The bounds tried here do not separate that from a mild
 pacing regression.
 
+## After the merge
+
+CI runs from 2026-11-07 to 2026-12-20, counting attempts that were rerun, on
+commits that contain `193f3a8`. `Test (macos-latest)` ran to completion 100
+times. A partial rerun lists the jobs it did not rerun again under new ids, and
+those copies are counted once. Eight of the 100 failed in a test binary that
+runs earlier and did not reach these tests, which leaves 92. Cancelled jobs are
+not counted. The 60 runs before the change were not checked for such copies.
+
+One failed: `workers_whose_endpoints_drained_leave_the_rate_to_the_others` on
+`8afaf6a0` (run 49780457806), "paced for 2.963632706s of 4.084552791s with 13
+stalls", against the 2.7 s bound. That is the shape the 160-spinner session
+showed, where an overloaded host slows the paced time as well as stopping it.
+Reopen if it fails again on `macos-latest`: the 2.7 s bound is the one to
+replace, and `common::sets_between_stops`, which measures the host's stops, is
+the candidate.
+
+On `ubuntu-latest` these tests failed five times, all with ENOMEM from
+`io_uring_setup` (`2026-12-15-ring-setup-enomem.md`).
+
+The failure of `a_drained_endpoint_does_not_slow_the_other` at 391/s on Linux is
+a different test and a different cause
+(`2026-12-20-prefill-delayed-ack.md`).
+
 ## Ruled out
 
 - **The remaining connections cannot use the whole rate.** With no spinners the
@@ -145,7 +170,8 @@ pacing regression.
 - Whether lost tokens contribute. A 100 ms hold took runs over 2.1 s from 5 of
   12 to 2 of 12 at 48 spinners, which 12 runs cannot separate from chance.
   `WorkerLimiter::dropped()` would measure it and was not read.
-- Whether the CI failures have this shape. CI logs record only the span.
+- Whether the five CI failures above have this shape. Those logs record only the
+  span.
 - Why the failures appear on `macos-latest` and not on Linux. Linux 6.1 and
   later runs ringline's io_uring backend and macOS the mio one, and the runners'
   core counts were not checked.
