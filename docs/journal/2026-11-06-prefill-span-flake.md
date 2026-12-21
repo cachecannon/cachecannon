@@ -2,7 +2,7 @@
 
 - **Opened:** 2026-11-06
 - **Status:** CLOSED — shipped in #276 (`193f3a8`). On `macos-latest` it has
-  failed once in 92 job executions since, against 5 in 60 CI runs before,
+  failed once in about 92 job executions since, against 5 in 60 CI runs before,
   counted differently; see "After the merge". The disjoint-worker tests now bound the time between SETs
   with gaps over 25 ms left out, the number of those gaps, and the time they
   take. On fresh runs at 160 CPU spinners on one host, after every bound was
@@ -113,11 +113,11 @@ pacing regression.
 ## After the merge
 
 CI runs from 2026-11-07 to 2026-12-20, counting attempts that were rerun, on
-commits that contain `193f3a8`. `Test (macos-latest)` ran to completion 100
-times. A partial rerun lists the jobs it did not rerun again under new ids, and
-those copies are counted once. Eight of the 100 failed in a test binary that
-runs earlier and did not reach these tests, which leaves 92. Cancelled jobs are
-not counted. The 60 runs before the change were not checked for such copies.
+commits that contain `193f3a8`. `Test (macos-latest)` ran to completion about
+100 times. A partial rerun lists the jobs it did not rerun again under new ids,
+and those copies are counted once. Eight of the jobs failed in a test binary
+that runs earlier and did not reach these tests, which leaves about 92.
+Cancelled jobs are not counted. The 60 runs before the change were not checked for such copies.
 
 One failed: `workers_whose_endpoints_drained_leave_the_rate_to_the_others` on
 `8afaf6a0` (run 49780457806), "paced for 2.963632706s of 4.084552791s with 13

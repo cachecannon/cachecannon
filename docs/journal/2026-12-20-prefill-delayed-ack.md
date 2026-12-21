@@ -24,11 +24,12 @@ so the failure is intermittent, and `main` was not red.
 
 ## Mechanism
 
-The client sends a batch of four SETs in one send. The server wrote each 5-byte
-reply on its own, on a socket with Nagle on, so replies 2 to 4 were held until
-the client acknowledged reply 1. The client sends nothing until it has room for
-a whole batch, so nothing carried that ACK, and it waited for the kernel's
-delayed-ACK timer. Each connection then completes one batch per timer period.
+The client sends up to four SETs in one send, and fewer when the pacer refuses it
+part way. The server wrote each 5-byte reply on its own, on a socket with Nagle
+on, so with two or more SETs the replies after the first could be held until the
+client acknowledged it. In the traced runs a group of one SET never ended with a
+reply held. The client sends nothing until it has room for a whole batch, so
+nothing carried that ACK, and it waited for the kernel's delayed-ACK timer. Each connection then completes one batch per timer period.
 
 After the drain 4 connections are left, and 4 connections x 4 SETs / 391 per
 second is 41 ms. Before the drain 8 connections in this state send about 780/s.
@@ -40,14 +41,14 @@ runs had 19 to 35 gaps of at least 35 ms after a held reply, over the whole
 prefill. Those gaps covered 47 to 77% of its time, and the run still held
 2000/s. In the 26 failing runs the median connection had 76 such gaps, covering
 90% of its time. What moves a run from the first state to the second was not
-traced.
+traced. A run can also leave the second state: two failing runs were slow only
+before the drain (773/s and 868/s) and held 2000/s after it.
 
 ## Evidence
 
 One 16-vCPU guest on kernel 6.12.116 (Debian 13), test pinned to 4 CPUs, seven
 arms interleaved, run alone (not inside the full suite). The predictions were
-written into the SystemsLab context
-(`01a29677-e849-7037-d2c5-a93c2cae6e48`) before the runs.
+written down before the runs.
 
 | Arm | Runs | Failed |
 |-----|------|--------|
@@ -60,7 +61,8 @@ written into the SystemsLab context
 | `TCP_NODELAY`, release, pacer mutant | 10 | 10 |
 
 - The `quickack` arm ran the same binary as the first arm. Only the kernel's ACK
-  policy differed.
+  policy differed. The kernel's count of delayed ACKs sent had a median of 426 per
+  run in the first arm, 0 with `quickack` and 4 with `TCP_NODELAY`.
 - The pacer mutant sleeps at least 30 ms when the pacer refuses a connection. It
   shows that the test still fails on a slow pacer.
 - The traced arm recorded, after each reply, the bytes the kernel had not yet
@@ -84,8 +86,11 @@ set `TCP_NODELAY`.
   release with `TCP_NODELAY` set.
 - **The pacer, `requeue_drained_prefill` and `route_partition`.** The product
   code was the same in the failing arms and in the arms that never failed.
-- **The bound.** With the server fixed, the lowest rate in any run was 1995/s
-  against a bound of 1700/s.
+- **The bound, on the Linux guest.** With the server fixed, the lowest rate in any
+  run there was 1995/s against a bound of 1700/s. This does not cover a heavily
+  loaded host: on a shared 16-core Mac at load averages of about 58 to over 200,
+  the test failed 5 of 14 runs with this change and 5 of 14 without it. That
+  failure is not explained here.
 
 ## Why the old test did not show it
 

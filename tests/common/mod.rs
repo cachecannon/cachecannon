@@ -69,6 +69,7 @@ fn spawn_on(
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             // macOS returns EINVAL if the client already reset the connection.
+            // Anything the client sent first is not served.
             if stream.set_nodelay(true).is_err() {
                 continue;
             }

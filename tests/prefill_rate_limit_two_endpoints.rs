@@ -143,7 +143,7 @@ fn one_try() {
         "too few SETs after the drain: {shown}"
     );
     // A stop of the host can shorten the span by at most the pacer's hold,
-    // about 10 ms, and a longer stop lengthens it. So a span this short means
+    // about 12 ms, and a longer stop lengthens it. So a span this short means
     // the pacer ran too fast.
     assert!(span.as_secs_f64() > 1.6, "{shown}");
 }
