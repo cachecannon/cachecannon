@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown name, an empty list, a repeated name, and the key without `tls = true`. Unset keeps the
   0.2.0 behaviour. (#318)
 
+### Fixed
+- With `tls = true`, a run opens its first connection about 18 ms sooner on Linux. 0.2.0 opened
+  it 21 to 27 ms later than 0.1.x, and its entry gives the cause as unknown. Most of that time
+  is a one-time initialization of the TLS library's random number generator, which now runs on
+  a background thread from the start of the run. With `auto_discovery`, the discovery connection
+  can still wait for part of it. (#321)
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

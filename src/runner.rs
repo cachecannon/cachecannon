@@ -63,6 +63,34 @@ pub fn run_benchmark(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     run_benchmark_full(config, cpu_ids, formatter, running)
 }
 
+/// Initialize the TLS provider's random number generator on a detached thread.
+///
+/// The first `RAND_bytes` in the process seeds aws-lc's global generator from
+/// CPU jitter, under a `CRYPTO_once`, which takes about 23 ms on Linux. Without
+/// this thread the first TLS connection does that work, and any other worker
+/// that creates a connection meanwhile waits for it. A connection created while
+/// this thread is still initializing waits for the rest.
+///
+/// Returns the handle so a test can join it. `None` means the thread did not
+/// start, and the first connection does the initialization.
+fn warm_tls_rng(
+    rng: &'static dyn rustls::crypto::SecureRandom,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("tls-rng-warm".to_string())
+        .spawn(move || {
+            let mut buf = [0u8; 32];
+            // A failure is only logged: the first connection makes the same
+            // call and reports it.
+            match rng.fill(&mut buf) {
+                Ok(()) => tracing::debug!("TLS RNG initialized"),
+                Err(e) => tracing::debug!("TLS RNG initialization failed ({e:?})"),
+            }
+        })
+        .inspect_err(|e| tracing::debug!("TLS RNG thread did not start ({e})"))
+        .ok()
+}
+
 /// Run the full benchmark with the given configuration and pre-built
 /// components.
 ///
@@ -91,6 +119,12 @@ pub fn run_benchmark_full(
         seed,
         "rng seed (set general.seed = {seed} to repeat this key sequence)"
     );
+
+    // Started before the work that takes time (the value pool fill, the prefill
+    // queues, the worker launch) so that it runs alongside it.
+    if config.target.tls {
+        warm_tls_rng(rustls::crypto::aws_lc_rs::default_provider().secure_random);
+    }
 
     // Refuse a connection count ringline's table cannot hold before any trace
     // is read, endpoint discovered or prefill queue built.
@@ -2494,6 +2528,29 @@ mod tls_tests {
             err.to_string().contains("absent.key"),
             "error should name the file: {err}"
         );
+    }
+
+    /// Counts the bytes requested of it.
+    #[derive(Debug)]
+    struct CountingRng(std::sync::atomic::AtomicUsize);
+
+    impl rustls::crypto::SecureRandom for CountingRng {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+            self.0
+                .fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn warm_tls_rng_draws_from_the_generator() {
+        static RNG: CountingRng = CountingRng(std::sync::atomic::AtomicUsize::new(0));
+        super::warm_tls_rng(&RNG)
+            .expect("the thread starts")
+            .join()
+            .expect("the thread does not panic");
+        let drawn = RNG.0.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(drawn > 0, "no bytes were requested");
     }
 }
 
