@@ -2082,6 +2082,7 @@ mod tests {
             store_connections: 1,
             load_connections: 1,
             store_queue: None,
+            idle_ttl: None,
         };
         let kv = super::KvReplay::load(&kv_cfg).unwrap();
         std::fs::remove_file(&path).unwrap();

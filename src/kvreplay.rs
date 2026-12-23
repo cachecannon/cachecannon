@@ -155,6 +155,9 @@ pub struct KvReplay {
     store_queue: Option<usize>,
     /// Objects of the request with the most, for sizing the send pool.
     max_objects: usize,
+    /// `idle_ttl / speedup` in seconds: every SET carries `EX` with it and a
+    /// hit sends `EXPIRE` with it. `None` without `idle_ttl`.
+    ttl_secs: Option<u64>,
     /// When trace time 0 is, set by the runner as warmup starts.
     start: OnceLock<Instant>,
     /// Requests finished, replayed or failed.
@@ -170,6 +173,9 @@ impl KvReplay {
     /// `requests_out`, and start the thread that reads the rest of the trace.
     pub fn load(cfg: &crate::config::KvReplay) -> Result<Self, String> {
         let geometry = geometry(cfg)?;
+        let ttl_secs = cfg
+            .server_ttl_secs()
+            .map_err(|e| format!("workload.kv_replay: {e}"))?;
         let trace_err = |e: kvtrace::Error| format!("kv_replay trace {}: {e}", cfg.trace.display());
         let mut reader = RequestReader::open(&cfg.trace).map_err(trace_err)?;
         let chunk_tokens = u64::from(reader.chunk_tokens());
@@ -243,6 +249,7 @@ impl KvReplay {
             load_connections: cfg.load_connections,
             store_queue: cfg.store_queue,
             max_objects,
+            ttl_secs,
             start: OnceLock::new(),
             finished: AtomicUsize::new(0),
             fatal_error: OnceLock::new(),
@@ -2217,6 +2224,9 @@ async fn run_request(
     o.ready_ns = Instant::now()
         .saturating_duration_since(ready_from)
         .as_nanos() as u64;
+    if let Some(ttl) = kv.ttl_secs {
+        refresh(client, ttl, inflight, s, gets).await?;
+    }
 
     // 3. Store.
     if store_inline && !s.sets.is_empty() {
@@ -2280,6 +2290,9 @@ async fn run_request_vllm(
     o.ready_ns = Instant::now()
         .saturating_duration_since(ready_from)
         .as_nanos() as u64;
+    if let (Some(ttl), Some(objects)) = (kv.ttl_secs, objects.as_deref()) {
+        refresh(client, ttl, inflight, objects, gets).await?;
+    }
     settle(&mut o, kv, u64::from(req.input_tokens));
     match objects {
         Some(objects) if !objects.sets.is_empty() => *queued = Some(objects),
@@ -2317,12 +2330,23 @@ async fn store(
             let i = sets[next];
             let len = s.objects[i].size as usize;
             let before = client.pending_count();
-            let sent = if len >= ZC_VALUE_THRESHOLD {
-                let guard = make_value_guard(rng, ctx.value_pool, len, pool_len);
-                client.fire_set_with_guard(s.key(i), guard, i as u64)
-            } else {
-                let value = value_slice(rng, ctx.value_pool, len, pool_len);
-                client.fire_set(s.key(i), value, i as u64)
+            let sent = match (len >= ZC_VALUE_THRESHOLD, ctx.kv.ttl_secs) {
+                (true, None) => {
+                    let guard = make_value_guard(rng, ctx.value_pool, len, pool_len);
+                    client.fire_set_with_guard(s.key(i), guard, i as u64)
+                }
+                (true, Some(ttl)) => {
+                    let guard = make_value_guard(rng, ctx.value_pool, len, pool_len);
+                    client.fire_set_ex_with_guard(s.key(i), guard, ttl, i as u64)
+                }
+                (false, None) => {
+                    let value = value_slice(rng, ctx.value_pool, len, pool_len);
+                    client.fire_set(s.key(i), value, i as u64)
+                }
+                (false, Some(ttl)) => {
+                    let value = value_slice(rng, ctx.value_pool, len, pool_len);
+                    client.fire_set_ex(s.key(i), value, ttl, i as u64)
+                }
             };
             if sent.is_err() {
                 note_failed_fire(before, client.pending_count(), inflight, true);
@@ -2345,16 +2369,94 @@ async fn store(
     Ok(())
 }
 
-/// Count `n` EXISTS sent and answered. The pipeline has no result callback,
-/// so the bytes are counted here: `tx_bytes` as encoded, and a 4-byte
-/// `:0\r\n` or `:1\r\n` reply each.
-fn note_lookup(n: usize, tx_bytes: u64) {
+/// With `idle_ttl`: reset the TTL of the first `n` objects of `s`, those
+/// whose GETs were sent, to `ttl` seconds with one pipeline of EXPIRE. Sent
+/// after the load and after `ready_ns` is taken, so it is in no lookup, load
+/// or ready time, and before the request's stores. An EXPIRE answering 0 (the
+/// object expired or was evicted since its GET) is not an error.
+async fn refresh(
+    client: &mut ringline_redis::Client,
+    ttl: u64,
+    inflight: &mut InFlight,
+    s: &Scratch,
+    n: usize,
+) -> Result<(), Failure> {
+    if n == 0 {
+        return Ok(());
+    }
+    let ttl_arg = ttl.to_string();
+    let ttl_arg = ttl_arg.as_bytes();
+    let mut pipeline = client.pipeline();
+    let mut tx_bytes = 0u64;
+    for i in 0..n {
+        let key = s.key(i);
+        tx_bytes += expire_len(key.len(), ttl_arg.len()) as u64;
+        pipeline = pipeline.cmd(&resp_proto::Request::cmd(b"EXPIRE").arg(key).arg(ttl_arg));
+    }
+    let fired_at = Instant::now();
+    for _ in 0..n {
+        inflight.push(fired_at);
+    }
+    let replies = recv_with_timeout(pipeline.execute(), inflight)
+        .await
+        .map_err(|failed| Failure::Disconnect(failed.close(client)))?;
+    inflight.forget_newest(n);
+    let values = match replies {
+        Ok(values) => values,
+        Err(ringline_redis::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotConnected => {
+            return Err(Failure::Closed);
+        }
+        Err(ringline_redis::Error::Io(_)) => {
+            metrics::REQUESTS_SEND_FAILED.add(n as u64);
+            return Err(Failure::Request);
+        }
+        Err(ringline_redis::Error::Redis(msg)) => {
+            tracing::debug!("kv replay: EXPIRE error reply: {msg}");
+            note_sent(n, tx_bytes);
+            metrics::REQUEST_ERRORS.increment();
+            return Err(Failure::Request);
+        }
+        Err(ringline_redis::Error::ConnectionClosed) => return Err(Failure::Closed),
+        Err(e) => {
+            tracing::debug!("kv replay: EXPIRE pipeline failed: {e}");
+            return Err(Failure::Disconnect(DisconnectReason::RecvError));
+        }
+    };
+    note_sent(n, tx_bytes);
+    for v in values {
+        if !matches!(v, resp_proto::Value::Integer(_)) {
+            tracing::debug!("kv replay: unexpected EXPIRE reply {v:?}");
+            metrics::REQUEST_ERRORS.increment();
+            return Err(Failure::Request);
+        }
+    }
+    Ok(())
+}
+
+/// Encoded length of `EXPIRE <key> <ttl>` with a `key_len`-byte key and a
+/// `ttl_len`-digit TTL: `*3\r\n$6\r\nEXPIRE\r\n`, then each argument as
+/// `$<len>\r\n<arg>\r\n`.
+fn expire_len(key_len: usize, ttl_len: usize) -> usize {
+    let arg = |len: usize| 1 + decimal_len(len) + 2 + len + 2;
+    16 + arg(key_len) + arg(ttl_len)
+}
+
+/// Count `n` commands of a pipeline (EXISTS or EXPIRE) sent and answered.
+/// The pipeline has no result callback, so the bytes are counted here:
+/// `tx_bytes` as encoded, and a 4-byte `:0\r\n` or `:1\r\n` reply each.
+fn note_sent(n: usize, tx_bytes: u64) {
     let n = n as u64;
     metrics::REQUESTS_SENT.add(n);
     metrics::RESPONSES_RECEIVED.add(n);
-    metrics::KV_EXISTS_COUNT.add(n);
     metrics::BYTES_TX.add(tx_bytes);
     metrics::BYTES_RX.add(4 * n);
+}
+
+/// Count `n` EXISTS sent and answered, in the counters [`note_sent`] counts
+/// and in `kv_exists`.
+fn note_lookup(n: usize, tx_bytes: u64) {
+    note_sent(n, tx_bytes);
+    metrics::KV_EXISTS_COUNT.add(n as u64);
 }
 
 fn decimal_len(mut v: usize) -> usize {
@@ -2494,6 +2596,24 @@ impl KvReplay {
 mod tests {
     use super::*;
 
+    /// The send pool holds `max_key_len() + REQUEST_FRAMING` bytes per object
+    /// for the lookup pipeline (`SendLoad::kv_replay`); the EXPIRE pipeline,
+    /// sent whole the same way, must fit in it too, at the largest TTL
+    /// `server_ttl_secs` accepts.
+    #[test]
+    fn an_expire_fits_the_lookup_send_pool_sizing() {
+        let max_ttl_digits = (i64::MAX / 1000).to_string().len();
+        for key_len in [1, 19, 23, 99, 100, 999, 1000, 9999] {
+            let expire = expire_len(key_len, max_ttl_digits);
+            assert!(
+                expire <= key_len + crate::runner::REQUEST_FRAMING,
+                "{key_len}-byte key: EXPIRE is {expire} bytes"
+            );
+        }
+        // `*3\r\n$6\r\nEXPIRE\r\n$4\r\nkey1\r\n$3\r\n300\r\n`
+        assert_eq!(expire_len(4, 3), 16 + 10 + 9);
+    }
+
     #[test]
     fn lookup_prefix_is_the_minimum_over_ranks() {
         // 3 chunks x 2 ranks, chunk-major.
@@ -2546,6 +2666,7 @@ mod tests {
             store_connections: 0,
             load_connections: 0,
             store_queue: None,
+            idle_ttl: None,
         }
     }
 
