@@ -1,11 +1,13 @@
 # Session-linked KV traces for `kv_replay`, and session-aware replay
 
 - **Opened:** 2026-12-21
-- **Status:** OPEN. Plan only, nothing built. A converter from the Qwen-Bailian
-  traces to the kvtrace request format is to be written in
-  pelikan-io/cachesim. Session-aware replay (a per-workload idle TTL, and a DEL
-  of a session's objects when it ends) is deferred until a converted trace
-  carries session ids; the conditions are below.
+- **Updated:** 2026-12-22
+- **Status:** OPEN. Decision 1 is done: `cachesim convert -f bailian`
+  (pelikan-io/cachesim#23) converts the four Qwen-Bailian files with
+  `session_id` set, cachecannon depends on kvtrace at that commit (#323), and
+  `kv_replay` replays each converted trace to completion against Valkey.
+  Decision 2 (a per-workload idle TTL, and a DEL of a session's objects when
+  it ends) is not started; its reopen condition is now met.
 
 ## Problem
 
@@ -34,6 +36,9 @@ All figures below are the paper's, from the v1 HTML read on 2026-12-21. None
 was measured with cachecannon.
 
 - Blocks are 16 tokens, keyed by vLLM-style prefix-chained hashes (§3.3).
+  Does not hold for the published ids of traceA and traceB, whose ids
+  identify one block's content, not its prefix; see "What the data showed"
+  under Decision 1.
 - Measurements assume unlimited capacity (§4 introduction). Fig. 6
   (§4.4) compares a per-workload idle TTL with one pooled TTL (6a), and idle
   TTLs of 1, 5 and 30 minutes with reclamation at session completion (6b). It
@@ -53,7 +58,7 @@ was measured with cachecannon.
 - The paper links no code, simulator or processed traces, and does not say
   whether it will.
 
-## Decision 1: a Qwen-Bailian converter (GO, not started)
+## Decision 1: a Qwen-Bailian converter (GO, done)
 
 The paper's Qwen-Bailian traces are public:
 https://github.com/alibaba-edu/qwen-bailian-usagetraces-anon (Apache-2.0).
@@ -78,15 +83,18 @@ Open before building:
   child turn's ids extend its parent's before relying on the paper. If they
   are chained, a 256-token chunk (LMCache's default chunk size) is identified
   by the last of its 16 block ids, which is how the paper regroups blocks
-  (Appendix A.2). If they are not, the converter must chain them.
+  (Appendix A.2). If they are not, the converter must chain them. Answered:
+  chained in two files and not in the other two, so the converter chains them
+  (below).
 - The README's FAQ says the final input block's hash can differ from the
   expected value because the first output token replaces its padding, and
   that a later turn's input lacks the `<think>` and `</think>` tokens of the
   previous turn's output. The converter should count how often a turn's ids
-  fail to extend its parent's.
+  fail to extend its parent's. Answered below.
 - Whether `chat_id` names a request or a conversation. The README example
   (`chat_id` 159, `parent_chat_id` 55) suggests a request, with the
   conversation reached through the parent chain. Check this on the data.
+  Answered: a request (below).
 
 Done when: the four files convert; the converter's tests pin the field
 mapping, the session reconstruction and the chunk regrouping; cachecannon's
@@ -94,7 +102,96 @@ kvtrace pin (`Cargo.toml`) moves to a cachesim revision that contains the
 converter; and `kv_replay` runs each converted trace to completion against
 Valkey.
 
-## Decision 2: session-aware replay (deferred)
+### What the data showed
+
+Counted over every line of the four files, downloaded on 2026-12-22, whose
+SHA-256 matched the repository's Git LFS pointers. In all four,
+`ceil(input_length / 16)` equals the number of `hash_ids` on every line, and
+timestamps are non-decreasing over about 0 to 7,200 s.
+
+| | coder | thinking | traceA | traceB |
+|---|---|---|---|---|
+| requests | 43,011 | 10,812 | 43,058 | 172,800 |
+| hash ids that follow two different preceding ids | 0 | 0 | 16,686 | 44,869 |
+| requests that repeat an id | 0 | 0 | 7,055 | 6,512 |
+| requests with a parent | 16,605 | 1,200 | 19,957 | 0 |
+| conversations with more than one request (largest) | 6,693 (54) | 509 (16) | 9,012 (37) | 0 (1) |
+| child shares every parent id but the last | 93.1% | 93.5% | 94.2% | – |
+| child extends every parent id | 6.5% | 2.8% | 5.8% | – |
+| child shares a shorter prefix | 72 (0.4%) | 44 (3.7%) | 0 | – |
+
+- Prefix chaining: in coder and thinking an id identifies its whole prefix.
+  In traceA and traceB it identifies one block's content: traceB's id 109
+  ends unrelated requests (`[154, 155, 156, 109]`, `[572, 573, 574, 109]`).
+  Keying a 256-token chunk on its last block id would turn 2,167 traceA
+  full-chunk reads (0.6%) and 26,725 traceB reads (5.1%) into hits on a chunk
+  with a different prefix. The paper's §3.3 statement and the Appendix A.2
+  regrouping hold for coder and thinking only.
+- `chat_id` names one request. It is unique per line in every file, every
+  `parent_chat_id` other than -1 names an earlier line, a root's `turn` is 1,
+  and a child's `turn` is its parent's plus one. traceB has no parent links,
+  so it has no conversations longer than one request.
+- Extension: most children share every parent id but the last, the block the
+  next turn's text extends. The shorter-prefix cases are 72 coder children
+  and 44 thinking children; the thinking share is consistent with the README's
+  `<think>` caveat. traceA has none.
+
+### What was built
+
+pelikan-io/cachesim#23 (merged as 77711a2) adds `cachesim convert -f bailian`
+(`crates/kvtrace/src/bailian.rs`):
+
+- Each distinct pair (previous chunk id, the chunk's block ids) gets the next
+  dense chunk id, so two requests share a chunk id exactly when their block
+  ids agree from the start of the prompt through that chunk. On coder and
+  thinking this gives the same sharing as the last block id (320,072 and
+  107,002 distinct 256-token chunks either way).
+- `session_id` is the `req_id` of the first request of the `parent_chat_id`
+  chain. A parent not earlier in the file starts a new session and is
+  counted; none of the four files has one.
+- Full chunks only, as for Mooncake. Tests pin the field mapping, the session
+  reconstruction, the prefix keying and the regrouping to 256-token chunks;
+  each was broken on purpose and seen to fail.
+
+cachecannon #323 points `kvtrace` and `cachetrace` at 77711a2. The trace
+format is unchanged, so `kv_replay` needed no code change. `cachetrace` at
+that commit refuses some traces `[workload.trace_replay]` used to accept; the
+CHANGELOG entry lists them.
+
+### Replays
+
+Each converted trace (256-token chunks) was replayed by cachecannon at the
+#323 dependency commit against a fresh Valkey 8.1.1 on loopback, in a 16 GiB
+Linux VM: open loop at `speedup = 30`, 64 connections, 4 threads,
+`pipeline_depth = 32`, `kv_bytes_per_token = 16` (4 KiB objects),
+`set-from-miss`, no `maxmemory`. The prediction, written before the run: no
+failed request, Valkey's key count equal to the trace's distinct chunks, and
+cached tokens at or below an unbounded cache that serves requests one at a
+time in file order (computed separately from the source files). Measured,
+one run each:
+
+| | requests (failed) | input tokens | cached tokens | new tokens | cached | unbounded, in order | Valkey keys |
+|---|---|---|---|---|---|---|---|
+| coder | 43,011 (0) | 247,212,429 | 159,922,927 | 87,289,502 | 64.7% | 159,927,808 | 320,072 |
+| thinking | 10,812 (0) | 51,496,311 | 22,739,200 | 28,757,111 | 44.2% | 22,775,296 | 107,002 |
+| traceA | 43,058 (0) | 100,382,715 | 53,168,891 | 47,213,824 | 53.0% | 53,190,144 | 163,070 |
+| traceB | 172,800 (0) | 158,029,113 | 71,078,643 | 86,950,470 | 45.0% | 71,206,400 | 250,990 |
+
+Every replay exited 0 with no errors, timeouts or evictions, and each key
+count equals the converted trace's distinct chunks. Cached tokens are below
+the in-order bound in all four. Requests in flight together can each miss a
+chunk the other has not stored yet, which we expect is the reason; not
+measured. The bound
+counts a full-prompt hit as every token, and `kv_replay` counts one fewer
+(`cached_tokens` in `src/kvreplay.rs`, following LMCache); full hits were 17,
+0, 5 and 13, so that accounts for at most 17 tokens of each difference.
+Schedule lag stayed under 3 ms (maximum).
+
+These are functional checks at 4 KiB objects with no capacity limit, not a
+capacity study; object size does not change which chunks hit when nothing
+is evicted.
+
+## Decision 2: session-aware replay (not started; reopen condition met)
 
 Considered, in two parts:
 
@@ -104,10 +201,11 @@ Considered, in two parts:
 - A DEL, when a session ends, of the session's objects that no other session
   has read.
 
-Not built yet. No converter writes `session_id` until Decision 1 lands, and
-`kv_replay` does not read it. Sessions are needed to choose the TTL (the 90th
-percentile of within-session gaps) and to count within-session hits; the TTL
-itself is per workload.
+Not built yet. When this was written no converter wrote `session_id`; since
+pelikan-io/cachesim#23 the Bailian converter does, and `kv_replay` still does
+not read it. Sessions are needed to choose the TTL (the 90th percentile of
+within-session gaps) and to count within-session hits; the TTL itself is per
+workload.
 
 The idle TTL needs no server support: `SET ... EX` on write and `GETEX` or
 `EXPIRE` on hit, against Valkey with `maxmemory` set and an eviction policy.
@@ -127,11 +225,11 @@ request is identified in each trace, or how sessions still open at the end of
 its two-hour window are treated.
 
 Reopen the idle TTL when a Qwen-Bailian trace converted under Decision 1
-replays with `session_id` set: measure per-workload idle TTL against eviction
-alone on Valkey with `maxmemory`. Reopen the session-end DEL with the idle TTL:
-mark each session's last request as A.6's analysis does, and report
-separately the sessions whose last request falls within that workload's
-idle TTL of the end of the window.
+replays with `session_id` set (met as of #323; not started): measure
+per-workload idle TTL against eviction alone on Valkey with `maxmemory`.
+Reopen the session-end DEL with the idle TTL: mark each session's last request
+as A.6's analysis does, and report separately the sessions whose last request
+falls within that workload's idle TTL of the end of the window.
 
 If TTLs are added, run open loop at `speedup = 1`, or divide the TTL by
 `speedup`. A request is due at its trace time divided by `speedup`
