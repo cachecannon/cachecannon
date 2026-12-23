@@ -532,7 +532,7 @@ impl KvReplay {
         let secs = ttl.as_secs_f64() / self.speedup;
         let whole = secs.round();
         // A trace-time TTL that divides evenly can still land a few ulps off
-        // a whole number (1s / 0.1 is 10.000000000000002).
+        // a whole number (21s / 0.7 is 30.000000000000004).
         let exact = (secs - whole).abs() <= 1e-9 * whole.max(1.0);
         // Valkey refuses an EX above i64::MAX / 1000 ("invalid expire time").
         let max = (i64::MAX / 1000) as f64;
@@ -2214,8 +2214,8 @@ mod validation_tests {
         assert_eq!(ttl("speedup = 0"), None);
         assert_eq!(ttl("speedup = 2\nidle_ttl = \"600s\""), Some(300));
         assert_eq!(ttl("idle_ttl = \"5m\""), Some(300));
-        // 1 / 0.1 is 10.000000000000002 in f64.
-        assert_eq!(ttl("speedup = 0.1\nidle_ttl = \"1s\""), Some(10));
+        // 21 / 0.7 is 30.000000000000004 in f64.
+        assert_eq!(ttl("speedup = 0.7\nidle_ttl = \"21s\""), Some(30));
         assert_eq!(ttl("speedup = 3\nidle_ttl = \"3s\""), Some(1));
         assert_eq!(ttl("speedup = 0.5\nidle_ttl = \"1500ms\""), Some(3));
     }
@@ -2236,6 +2236,12 @@ mod validation_tests {
                 "idle_ttl / speedup is 0.5 s",
             ),
             ("idle_ttl = \"1500ms\"", "", "idle_ttl / speedup is 1.5 s"),
+            // Within the rounding tolerance of 0, so refused only as below 1.
+            (
+                "idle_ttl = \"1ns\"",
+                "",
+                "idle_ttl / speedup is 0.000000001 s",
+            ),
             (
                 "speedup = 0.000001\nidle_ttl = \"10000000000000s\"",
                 "",

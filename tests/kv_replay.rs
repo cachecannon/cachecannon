@@ -2398,3 +2398,33 @@ fn kv_replay_idle_ttl_expire_answering_zero_is_not_an_error() {
         },
     );
 }
+
+/// With `idle_ttl`, a connection closed before its EXPIRE is answered fails
+/// the request, as a close during the load does: the server has answered
+/// its EXISTS and GETs, so it is not handed back to run again. The replay
+/// reconnects and finishes the other requests.
+#[test]
+fn kv_replay_idle_ttl_close_during_expire_fails_the_request() {
+    common::kv::isolated(
+        "kv_replay_idle_ttl_close_during_expire_fails_the_request",
+        || {
+            let server = Server::with_hooks(Hooks {
+                close_on_expire: Some(key(1, 0)),
+                ..Default::default()
+            });
+            let rows = replay(
+                &server,
+                &idle_ttl_trace(),
+                "speedup = 2\nidle_ttl = \"600s\"",
+            );
+            let ids: Vec<u64> = rows.iter().map(|r| r.req_id).collect();
+            assert_eq!(ids, [1, 3], "{rows:?}");
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 1);
+            // Request 2 ran once: its GETs and its EXPIRE were sent once, and
+            // its SET never.
+            assert_eq!(server.ops("GET"), vec![key(1, 0), key(2, 0)]);
+            assert_eq!(server.ops("EXPIRE"), vec![key(1, 0)]);
+            assert!(!server.sets().contains(&key(7, 0)), "{:?}", server.log());
+        },
+    );
+}

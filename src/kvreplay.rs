@@ -2401,22 +2401,30 @@ async fn refresh(
         .await
         .map_err(|failed| Failure::Disconnect(failed.close(client)))?;
     inflight.forget_newest(n);
+    // The server has answered this request's EXISTS and GETs, so a closed
+    // connection drops the connection and fails the request, as in `load`,
+    // rather than handing the request back (`Failure::Closed`).
     let values = match replies {
         Ok(values) => values,
         Err(ringline_redis::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotConnected => {
-            return Err(Failure::Closed);
+            return Err(Failure::Disconnect(DisconnectReason::SendError));
         }
         Err(ringline_redis::Error::Io(_)) => {
+            // `execute` sends nothing when the send pool cannot take the whole
+            // pipeline.
             metrics::REQUESTS_SEND_FAILED.add(n as u64);
             return Err(Failure::Request);
         }
         Err(ringline_redis::Error::Redis(msg)) => {
+            // `execute` read every reply before returning the error.
             tracing::debug!("kv replay: EXPIRE error reply: {msg}");
             note_sent(n, tx_bytes);
             metrics::REQUEST_ERRORS.increment();
             return Err(Failure::Request);
         }
-        Err(ringline_redis::Error::ConnectionClosed) => return Err(Failure::Closed),
+        Err(ringline_redis::Error::ConnectionClosed) => {
+            return Err(Failure::Disconnect(DisconnectReason::Eof));
+        }
         Err(e) => {
             tracing::debug!("kv replay: EXPIRE pipeline failed: {e}");
             return Err(Failure::Disconnect(DisconnectReason::RecvError));

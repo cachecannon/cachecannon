@@ -139,6 +139,9 @@ pub struct Hooks {
     /// Answer every `EXPIRE` with 0, as for a key that expired or was
     /// evicted, without changing the store.
     pub expire_answers_zero: bool,
+    /// Shut down the connection that sends the first EXPIRE of this key,
+    /// without replying.
+    pub close_on_expire: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -512,6 +515,12 @@ fn serve(stream: TcpStream, conn: usize, shared: Arc<Shared>) {
                         }
                     }
                     b"+OK\r\n".to_vec()
+                }
+                ("EXPIRE", _) if st.hooks.close_on_expire.as_ref() == Some(&key) => {
+                    st.hooks.close_on_expire = None;
+                    drop(st);
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                    return;
                 }
                 ("EXPIRE", _) => {
                     let found = st.store.contains_key(&key) && !st.hooks.expire_answers_zero;
