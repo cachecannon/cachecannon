@@ -35,12 +35,14 @@ pub fn key(chunk: u64, rank: u64) -> Vec<u8> {
 }
 
 /// One command the server received: its name (upper case), key, the
-/// connection it came on (numbered from 0 in accept order), and when it was
-/// read.
+/// arguments after the key (for a SET, those after the value, such as
+/// `EX <ttl>`), the connection it came on (numbered from 0 in accept order),
+/// and when it was read.
 #[derive(Debug, Clone)]
 pub struct Op {
     pub cmd: String,
     pub key: Vec<u8>,
+    pub args: Vec<String>,
     pub conn: usize,
     pub at: Instant,
 }
@@ -134,6 +136,9 @@ pub struct Hooks {
     /// Barriers holding an `EXISTS` until earlier async stores (and any
     /// `close_after_sets` they trigger) have completed on the server.
     pub wait_before_exists: Vec<WaitBeforeExists>,
+    /// Answer every `EXPIRE` with 0, as for a key that expired or was
+    /// evicted, without changing the store.
+    pub expire_answers_zero: bool,
 }
 
 #[derive(Default)]
@@ -165,7 +170,9 @@ struct Shared {
 }
 
 /// A RESP2 server holding every SET in memory. Answers PING, EXISTS (one
-/// key), GET, SET and DEL.
+/// key), GET, SET, EXPIRE and DEL. It records the arguments of SET and
+/// EXPIRE but keeps no expiry: `SET ... EX` stores the value for good, and
+/// `EXPIRE` answers 1 for a stored key and 0 otherwise.
 #[derive(Clone, Default)]
 pub struct Server {
     shared: Arc<Shared>,
@@ -318,9 +325,16 @@ fn serve(stream: TcpStream, conn: usize, shared: Arc<Shared>) {
                     }
                 }
             }
+            // SET's value is not kept in the log; the store has it.
+            let first_arg = if cmd == "SET" { 3 } else { 2 };
             st.log.push(Op {
                 cmd: cmd.clone(),
                 key: key.clone(),
+                args: args
+                    .iter()
+                    .skip(first_arg)
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect(),
                 conn,
                 at: Instant::now(),
             });
@@ -498,6 +512,10 @@ fn serve(stream: TcpStream, conn: usize, shared: Arc<Shared>) {
                         }
                     }
                     b"+OK\r\n".to_vec()
+                }
+                ("EXPIRE", _) => {
+                    let found = st.store.contains_key(&key) && !st.hooks.expire_answers_zero;
+                    format!(":{}\r\n", u8::from(found)).into_bytes()
                 }
                 ("DEL", _) => {
                     format!(":{}\r\n", u8::from(st.store.remove(&key).is_some())).into_bytes()
