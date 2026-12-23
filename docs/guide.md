@@ -326,6 +326,29 @@ Each trace request runs on one connection, in three dependent steps:
    `:1059-1065`). An object that came back nil is therefore not written again
    by the request that found it missing.
 
+### Idle TTL
+
+With `idle_ttl` set (a duration in trace time, such as `"300s"`), an object
+that no request reads for that long expires on the server:
+
+- every `SET` is sent as `SET <key> <value> EX <ttl>`;
+- after the load, the lookup connection sends one pipeline of
+  `EXPIRE <key> <ttl>`, one per object it sent a `GET` for, and then the
+  request's stores. A request with no hit sends no `EXPIRE`. An `EXPIRE` that
+  answers 0, because the object expired or was evicted since its `GET`, is not
+  an error.
+
+`<ttl>` is `idle_ttl / speedup` seconds, because a request is due at its trace
+time divided by `speedup`. The server's TTL has one-second resolution, so
+config load refuses an `idle_ttl / speedup` that is not a whole number of
+seconds of at least 1 (`idle_ttl = "300s"` with `speedup = 7` is refused;
+with `speedup = 10` it sends 30). It also refuses `speedup = 0`, where trace
+time is ignored, `[resp] module = "largeobj"`, and `protocol = "dma"`.
+
+The `EXPIRE` pipeline is sent after `ready_ns` is taken, so it is in no
+lookup, load or ready time. Its commands count in `requests_sent`,
+`responses_received`, `bytes_tx` and `bytes_rx`, and not in `kv_exists_count` (`exists` in the `kv_replay` results).
+
 ### Token accounting
 
 For a request with `input_tokens` prompt tokens whose first `h` chunks of

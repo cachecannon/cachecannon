@@ -125,7 +125,8 @@ plain `SET`, which replaces the module's keys with strings, and later
 `BLOB.TCP_GET`s of those keys answer `WRONGTYPE`. `[workload.kv_replay]` is
 accepted: its GETs and SETs use the module's commands under both `client`
 settings, and its lookups send `EXISTS`. The RESP workload sends no TTL, so
-every SET is the three-argument form `BLOB.TCP_SET` accepts.
+every SET is the three-argument form `BLOB.TCP_SET` accepts; config load
+refuses `[workload.kv_replay] idle_ttl` with this module for that reason.
 
 ### Connection Settings
 
@@ -412,6 +413,16 @@ client = "lmcache"
 # them. A store put back after it reached a closed connection goes in even
 # when the queue is full. Unset is no limit.
 # store_queue = 1024
+
+# Idle TTL, in trace time (a duration such as "300s"). Every SET is sent as
+# SET <key> <value> EX <ttl>, and after a trace request's load its lookup
+# connection sends one pipeline of EXPIRE <key> <ttl> for the objects it sent
+# GETs for, before the request's SETs. <ttl> is idle_ttl / speedup seconds.
+# Config load refuses a zero idle_ttl, speedup = 0, an idle_ttl / speedup
+# that is not a whole number of seconds of at least 1, [resp] module =
+# "largeobj", and protocol = "dma". Unset (the default) sends plain SET and
+# no EXPIRE.
+# idle_ttl = "300s"
 ```
 
 The object id is kvtrace's `chunk << 16 | slot << 12 | rank`, with slot 0.
@@ -428,7 +439,7 @@ being sent. `connection.pipeline_depth` bounds the GETs or SETs one trace
 request has in flight, or with `store_connections` the SETs one store
 connection has in flight; with `client = "vllm"` it does not apply, as each
 load- and store-priority connection has one GET or SET in flight.
-`connection.request_timeout` applies to every EXISTS, GET and SET.
+`connection.request_timeout` applies to every EXISTS, GET, SET and EXPIRE.
 `[resp] module = "largeobj"` sends `BLOB.TCP_GET` and `BLOB.TCP_SET` in place
 of `GET` and `SET` on every connection (including `store_connections` and
 `load_connections`). Lookups send `EXISTS`.
@@ -556,7 +567,9 @@ recorded then; one whose store was dropped finishes when it was dropped.
 The EXISTS, GETs and SETs are also counted in `requests`, `responses`,
 `bytes_tx` and `bytes_rx`, and the GETs and SETs in `get`, `set`, `hits` and
 `misses`. EXISTS have no per-operation latency: the lookup is sent as one
-pipeline whose replies arrive together.
+pipeline whose replies arrive together. With `idle_ttl`, the EXPIRE are
+counted in `requests`, `responses`, `bytes_tx` and `bytes_rx` and not in
+`exists`, and like the EXISTS have no per-operation latency.
 
 The clean and verbose formats print the request and token totals,
 `full_hits`, `misses_at_chunk_0`, `get_nil` and the distributions; `exists`,
@@ -921,6 +934,7 @@ Supported commands:
 - `SET key value` — Store value
 - `DEL key` — Delete, for a nonzero `delete` ratio or a `[workload.trace_replay]` DELETE row
 - `EXISTS key` — `[workload.kv_replay]` lookup
+- `SET key value EX ttl` and `EXPIRE key ttl` — `[workload.kv_replay]` with `idle_ttl`
 - `PING` — Connection health check
 - `HELLO 3` — Under `protocol = "resp3"`, once per connection
 

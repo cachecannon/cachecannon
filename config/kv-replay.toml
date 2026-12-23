@@ -45,6 +45,10 @@ key_prefix = "kv:"
 key_format = "hex"
 # One CSV row per trace request.
 requests_out = "kv-requests.csv"
+# Idle TTL in trace time: every SET carries EX idle_ttl / speedup seconds,
+# and a hit resets it with EXPIRE. idle_ttl / speedup must be a whole number
+# of seconds >= 1, and speedup > 0. Unset sends plain SET.
+# idle_ttl = "300s"
 
 [admin]
 format = "clean"
