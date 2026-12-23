@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown name, an empty list, a repeated name, and the key without `tls = true`. Unset keeps the
   0.2.0 behaviour. (#318)
 
+### Changed
+- `[workload.trace_replay]` refuses at startup a trace with no `timestamp` column, a `timestamp`
+  column that is not a nanosecond Timestamp, a `next_access_vtime` column that is not Int64, or a
+  `ttl` column that is neither Int32 nor of Null type (pyarrow's type for an all-null column).
+  0.1.0 through 0.2.0 replayed such a trace, since the replay reads none of those columns. A null
+  in `timestamp`, `obj_id`, `obj_size` or `next_access_vtime` now stops the replay with a read
+  error; earlier versions replayed a row with a null `obj_id` or `obj_size` using an unspecified
+  id or size. The checks come from cachesim's `cachetrace` reader, which this release depends on
+  at a newer commit. (#323)
+
 ### Fixed
 - With `tls = true`, a run opens its first connection about 18 ms sooner on Linux. 0.2.0 opened
   it 21 to 27 ms later than 0.1.x, and its entry gives the cause as unknown. Most of that time
