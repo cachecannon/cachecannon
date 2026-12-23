@@ -655,15 +655,20 @@ answered nor the failed count.
 
 The trace must have `obj_id` (UInt64) and `obj_size` (UInt32) columns, an
 `op` column if any of UInt8, and `obj_size` statistics in its footer, which
-size the send buffers. A file without them, with another type for one of
-these columns (pyarrow's default Int64, for example), or with no rows is
-refused when the run starts; a trace whose every row is skipped fails the run.
-A read error later in the file stops the replay at that row and fails the run
-after printing results. Config load refuses `[workload.trace_replay]` with a
-protocol other than `resp` or `resp3`, with more than one endpoint or cluster
-mode, and with `prefill`, `read_values`, `[workload.append]`,
-`[workload.saturation_search]`, `[workload.kv_replay]` or
-`routing = "routed"`.
+size the send buffers. It must also have a `timestamp` column of
+nanosecond Timestamp type, and a `next_access_vtime` column, if any, of
+Int64 and a `ttl` column, if any, of Int32 or Null, although the replay
+reads none of them. A file missing a required column, with another type for
+any of them (pyarrow's default Int64, for example), or with no rows is
+refused when the run starts; a trace whose every row is skipped fails the
+run. A null in `timestamp`, `obj_id`, `obj_size` or `next_access_vtime` is
+a read error. A read error stops the replay before the first row of the
+batch cachetrace was reading, so the rows of that batch before the error are
+not sent, and fails the run after printing results. Config load refuses
+`[workload.trace_replay]` with a protocol other than `resp` or `resp3`, with
+more than one endpoint or cluster mode, and with `prefill`, `read_values`,
+`[workload.append]`, `[workload.saturation_search]`, `[workload.kv_replay]`
+or `routing = "routed"`.
 
 #### Trace replay results
 

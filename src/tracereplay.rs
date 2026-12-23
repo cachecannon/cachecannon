@@ -325,10 +325,10 @@ impl TraceReplay {
 
 /// The row count and largest `obj_size` from the file's footer, after
 /// checking that the columns the replay reads have cachetrace's types:
-/// `obj_id` UInt64, `obj_size` UInt32 and, when present, `op` UInt8.
-/// cachetrace's reader treats a column of another type as missing and fills
-/// in a default, so a file with an Int64 `obj_id` (pyarrow's default integer)
-/// would otherwise replay every row as a GET of key 0.
+/// `obj_id` UInt64, `obj_size` UInt32 and, when present, `op` UInt8. These
+/// checks run before `TraceReader::open` checks every column cachetrace
+/// defines, `timestamp` included, and also refuse a Null-typed `op`, which
+/// cachetrace would read as no op.
 fn footer(path: &Path) -> Result<(usize, u32), String> {
     use arrow::datatypes::DataType;
     let err = |msg: String| format!("trace_replay trace {}: {msg}", path.display());
@@ -1066,6 +1066,45 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             let err = got.unwrap_err();
             assert!(err.contains(want), "{name}: {err}");
+        }
+    }
+
+    /// cachetrace's reader refuses a trace without a `timestamp` column, or
+    /// with one of another type, although the replay does not read it.
+    #[test]
+    fn load_refuses_a_missing_or_mistyped_timestamp() {
+        use arrow::datatypes::DataType::{Int64, UInt8, UInt32, UInt64};
+        let cases = [
+            (
+                "no-timestamp",
+                vec![("obj_id", UInt64), ("obj_size", UInt32), ("op", UInt8)],
+                "required column `timestamp` is missing",
+            ),
+            (
+                "int-timestamp",
+                vec![
+                    ("timestamp", Int64),
+                    ("obj_id", UInt64),
+                    ("obj_size", UInt32),
+                    ("op", UInt8),
+                ],
+                "column `timestamp` has type Int64",
+            ),
+        ];
+        for (name, cols, want) in cases {
+            let path = parquet(name, &cols, true);
+            let got = TraceReplay::load(&crate::config::TraceReplay {
+                trace: path.clone(),
+                key_prefix: String::new(),
+                key_format: KvKeyFormat::Hex,
+            })
+            .err();
+            std::fs::remove_file(&path).unwrap();
+            let err = got.expect("load accepted the trace");
+            assert!(
+                err.starts_with("trace_replay trace ") && err.contains(want),
+                "{name}: {err}"
+            );
         }
     }
 
