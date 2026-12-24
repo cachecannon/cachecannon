@@ -465,3 +465,36 @@ fn every_row_skipped_fails_the_run() {
         assert!(server.workload().is_empty());
     });
 }
+
+/// Rows with `key_size` and `value_size` set (consistent with `obj_size`)
+/// replay as rows without them: a SET still sends `obj_size` bytes as the
+/// value.
+#[test]
+fn size_columns_do_not_change_the_value_length() {
+    isolated("size_columns_do_not_change_the_value_length", || {
+        let mut rows = Vec::new();
+        for id in 1..=4u64 {
+            let mut r = row(id as i64, id, 100, SET);
+            r.key_size = Some(20);
+            r.value_size = Some(80);
+            rows.push(r);
+        }
+        let mut r = row(5, 5, 100, SET);
+        r.value_size = Some(90);
+        rows.push(r);
+        let server = Server::new(Duration::ZERO);
+        let addr = server.spawn();
+        let trace = write_trace("sizes", &rows);
+        run(addr, &trace, 1, "");
+        std::fs::remove_file(&trace).unwrap();
+        let got: Vec<_> = server
+            .workload()
+            .into_iter()
+            .map(|c| (c.name, c.key, c.len))
+            .collect();
+        let want: Vec<_> = (1..=5)
+            .map(|id| cmd("BLOB.TCP_SET", id, Some(100)))
+            .collect();
+        assert_eq!(got, want);
+    });
+}
