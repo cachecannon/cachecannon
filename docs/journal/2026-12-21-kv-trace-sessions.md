@@ -1,13 +1,14 @@
 # Session-linked KV traces for `kv_replay`, and session-aware replay
 
 - **Opened:** 2026-12-21
-- **Updated:** 2026-12-22
+- **Updated:** 2026-12-23
 - **Status:** OPEN. Decision 1 is done: `cachesim convert -f bailian`
   (pelikan-io/cachesim#23) converts the four Qwen-Bailian files with
   `session_id` set, cachecannon depends on kvtrace at that commit (#323), and
   `kv_replay` replays each converted trace to completion against Valkey.
-  Decision 2 (a per-workload idle TTL, and a DEL of a session's objects when
-  it ends) is not started; its reopen condition is now met.
+  Decision 2: `[workload.kv_replay] idle_ttl` sends a per-workload idle TTL.
+  Measuring it on a server is a NO-GO, from an offline simulation of three of
+  the traces. The DEL of a session's objects when it ends is not started.
 
 ## Problem
 
@@ -191,32 +192,82 @@ These are functional checks at 4 KiB objects with no capacity limit, not a
 capacity study; object size does not change which chunks hit when nothing
 is evicted.
 
-## Decision 2: session-aware replay (not started; reopen condition met)
+## Decision 2: session-aware replay (idle TTL: option added, NO-GO for a server measurement from an offline simulation; session-end DEL: not started)
 
 Considered, in two parts:
 
 - A per-workload idle TTL: an expiry set on each SET and refreshed on each
-  hit. The paper does not define its idle timer, but A.6's "after five
-  minutes of inactivity" implies it resets on access.
+  hit, at each workload's 90th percentile of within-session gaps
+  (arXiv 2611.10178 §4.4, measured there with unlimited capacity). The paper
+  does not define its idle timer, but A.6's "after five minutes of
+  inactivity" implies it resets on access.
 - A DEL, when a session ends, of the session's objects that no other session
   has read.
 
-Not built yet. When this was written no converter wrote `session_id`; since
-pelikan-io/cachesim#23 the Bailian converter does, and `kv_replay` still does
-not read it. Sessions are needed to choose the TTL (the 90th percentile of
-within-session gaps) and to count within-session hits; the TTL itself is per
-workload.
+### Idle TTL: NO-GO for a server measurement (2026-12-22)
 
-The idle TTL needs no server support: `SET ... EX` on write and `GETEX` or
-`EXPIRE` on hit, against Valkey with `maxmemory` set and an eviction policy.
-That would measure whether the paper's unlimited-capacity gains survive
-eviction. cachecannon sends no TTL in any workload today. Under `[resp] module
-= "largeobj"` every SET is the three-argument `BLOB.TCP_SET`
-(`docs/reference.md`), so a TTL there would need a separate `EXPIRE` on write
-and on each hit. Whether `BLOB.RDMA_SET` and vdma's `DMA.SET` take a TTL, and
-whether `EXPIRE` applies to their keys, has not been checked.
+An offline simulation replayed coder, thinking and traceA, converted at
+cachesim 77711a2 and merged by timestamp into one store. The simulator is not
+in this repository. The store used exact LRU with equal-size objects and a
+capacity of 1-50% of the 590,144 distinct chunks. Requests had zero duration,
+every touch restarted the idle timer, and expired objects were removed before
+anything was evicted. The within-session p90 gaps were coder 941.909 s,
+thinking 254.915 s, traceA 718.716 s, and 790.670 s pooled. The rule, written
+before the run, was to measure on a server only if the p90 TTLs gained 1
+percentage point (pp) of chunk hit ratio at some capacity.
 
-The session-end DEL also needs no server support, but no trace marks session
+- With one TTL for every workload, exact LRU and equal-size objects, the TTL
+  store holds a subset of what LRU holds, so it cannot hit more. No
+  single-TTL run did. At 10% capacity and below, a single TTL of 790 s or more
+  for all workloads never fired, because LRU evicted first.
+- Per-workload p90 TTLs lose to LRU at 50% and 25% capacity (-3.406 and
+  -2.117 pp). They gain +0.181 pp at 10% and +0.004 pp at 5%, and have no
+  effect at 2% and 1%.
+- The best combination from a grid of 15 s to 1800 s or none, chosen in
+  hindsight, gains at most +0.345 pp, at 5% capacity. It sets 60 s on
+  thinking and 300 s on traceA; thinking loses 8,633 hit chunks and coder and
+  traceA gain 13,844. The best setting changes with capacity. A finer grid,
+  not searched exhaustively, found at most +0.485 pp, at 1% capacity.
+- With no TTL and no capacity limit, the simulator's hits equal this entry's
+  "unbounded, in order" column for all three workloads.
+
+A second simulation modelled Valkey 8.1.1's sampled eviction (5 samples, a
+16-entry pool) with prompt expiry, 5 seeds. The p90 TTLs gained at most
++0.19 pp over no TTL, at 10% capacity (10, 5, 2 and 1% were run). The best
+combination found in hindsight gained about +0.9 pp, at 1% capacity; a denser
+search could pass 1 pp, which would not change the decision, since the rule is
+on the p90 TTLs. With expired objects removed only on lookup or eviction, the
+best combinations from the first grid lose to no TTL at every capacity run.
+This is a model, not a measurement of Valkey.
+
+So on these traces a per-workload idle TTL does not raise hits meaningfully,
+and no server measurement follows from this result. Limits: prompt expiry,
+one merge alignment and these workload proportions, equal object sizes, and
+two-hour windows.
+
+`[workload.kv_replay] idle_ttl` sends such a TTL: `SET ... EX` on each store
+and `EXPIRE` on each hit. It has been tested against the mock server in
+`tests/kv_replay.rs` and, for four requests with each `client`, against Valkey
+8.1.1 on loopback. Config load refuses it under `[resp] module =
+"largeobj"`, where every SET is the three-argument `BLOB.TCP_SET`
+(`docs/reference.md`) and a TTL would need a separate `EXPIRE` on write, and
+under `protocol = "dma"`: whether `BLOB.RDMA_SET` and vdma's `DMA.SET` take a
+TTL, and whether `EXPIRE` applies to their keys, has not been checked.
+
+Reopen the idle TTL measurement if any of these holds: workloads with
+different bytes per chunk share a store; a trace covers much more than two
+hours; or the working set is large enough against `maxmemory` that sampled
+eviction, including Valkey's default `maxmemory-samples` of 5, often evicts
+recently used objects. In the last case even one TTL for all workloads can
+raise hits if the server removes expired objects promptly; in the same model,
+on another trace, the gain disappears when they are removed only on lookup or
+eviction.
+Simulate the trace with sampled eviction first, then measure on a server if
+the gain is 1 pp or more.
+
+### Session-end DEL: not started
+
+The session-end DEL needs no server support, but no trace marks session
 end. Qwen-Bailian has no end-of-session field. A converter can mark each
 session's last request, but in a two-hour sample that also marks sessions that
 were still open when the window ended. The paper's analysis frees a session's
@@ -224,15 +275,12 @@ blocks "at a session's final request" (Appendix A.6). It does not say how that
 request is identified in each trace, or how sessions still open at the end of
 its two-hour window are treated.
 
-Reopen the idle TTL when a Qwen-Bailian trace converted under Decision 1
-replays with `session_id` set (met as of #323; not started): measure
-per-workload idle TTL against eviction alone on Valkey with `maxmemory`.
-Reopen the session-end DEL with the idle TTL: mark each session's last request
-as A.6's analysis does, and report separately the sessions whose last request
-falls within that workload's idle TTL of the end of the window.
+Reopen the session-end DEL with the idle TTL, or when a trace marks session
+end: mark each session's last request as A.6's analysis does, and report
+separately the sessions whose last request falls within that workload's idle
+TTL (or, with no TTL, its p90 gap) of the end of the window.
 
-If TTLs are added, run open loop at `speedup = 1`, or divide the TTL by
-`speedup`. A request is due at its trace time divided by `speedup`
-(`src/kvreplay.rs`), so at speedup s a wall-clock TTL of T covers s × T of
-trace time. Closed loop (`speedup = 0`) ignores timestamps, so a TTL there has
-no relation to the trace's gaps.
+Run any TTL open loop. A request is due at its trace time divided by `speedup`
+(`src/kvreplay.rs`), so `idle_ttl` is in trace time and the server is sent
+`idle_ttl / speedup`. Closed loop (`speedup = 0`) ignores timestamps, so a TTL
+there has no relation to the trace's gaps, and config load refuses it.

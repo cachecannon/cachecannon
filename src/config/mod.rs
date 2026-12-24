@@ -502,6 +502,52 @@ pub struct KvReplay {
     /// the queue is full. Unset (the default) is no limit.
     #[serde(default)]
     pub store_queue: Option<usize>,
+    /// Idle TTL in trace time, e.g. `"300s"`: every SET carries `EX` and a
+    /// hit sends `EXPIRE` for the objects whose GETs were sent, both with
+    /// `idle_ttl / speedup` seconds. Unset (the default) sends plain SET and
+    /// no EXPIRE.
+    #[serde(default, with = "humantime_serde_option")]
+    pub idle_ttl: Option<Duration>,
+}
+
+impl KvReplay {
+    /// The largest TTL accepted, in seconds. Valkey refuses one whose expiry
+    /// time (now plus the TTL, in milliseconds) overflows an i64; this leaves
+    /// 2.2e17 ms for the current time.
+    pub(crate) const MAX_SERVER_TTL_SECS: u64 = 9_000_000_000_000_000;
+
+    /// The TTL sent to the server, in seconds: `idle_ttl / speedup`. `None`
+    /// when `idle_ttl` is unset. `Err` when it cannot be sent as it is:
+    /// with `speedup = 0`, or when the quotient is not a whole number of
+    /// seconds between 1 and 9e15 (`MAX_SERVER_TTL_SECS`).
+    pub fn server_ttl_secs(&self) -> Result<Option<u64>, String> {
+        let Some(ttl) = self.idle_ttl else {
+            return Ok(None);
+        };
+        if ttl.is_zero() {
+            return Err("idle_ttl must be > 0 (unset for no TTL)".into());
+        }
+        if self.speedup == 0.0 {
+            return Err(
+                "idle_ttl needs speedup > 0: closed loop (speedup = 0) ignores trace time, so \
+                 the TTL would have no relation to the trace's gaps"
+                    .into(),
+            );
+        }
+        let secs = ttl.as_secs_f64() / self.speedup;
+        let whole = secs.round();
+        // A trace-time TTL that divides evenly can still land a few ulps off
+        // a whole number (21s / 0.7 is 30.000000000000004).
+        let exact = (secs - whole).abs() <= 1e-9 * whole.max(1.0);
+        if !exact || whole < 1.0 || whole > Self::MAX_SERVER_TTL_SECS as f64 {
+            return Err(format!(
+                "idle_ttl / speedup is {secs} s, which must be a whole number of seconds \
+                 between 1 and {} (the server TTL has one-second resolution)",
+                Self::MAX_SERVER_TTL_SECS
+            ));
+        }
+        Ok(Some(whole as u64))
+    }
 }
 
 /// How a KV replay sends a request's lookup, load and store.
@@ -1649,6 +1695,19 @@ impl Config {
             );
         }
         self.validate_kv_store_connections(kv)?;
+        if kv.idle_ttl.is_some() {
+            if let Err(e) = kv.server_ttl_secs() {
+                return bad(&e);
+            }
+            // `BLOB.TCP_SET` is sent as `key value`, with no TTL argument.
+            if self.resp.module == RespModule::LargeObj {
+                return bad("idle_ttl cannot be combined with [resp] module = \"largeobj\"");
+            }
+            // Whether the DMA modules' SETs take a TTL is unchecked.
+            if self.target.protocol == Protocol::Dma {
+                return bad("idle_ttl cannot be combined with protocol = \"dma\"");
+            }
+        }
         if self.target.cluster || self.target.endpoints.len() > 1 {
             return bad(
                 "needs a single endpoint; cluster and multi-endpoint routing are not supported",
@@ -2142,6 +2201,68 @@ mod validation_tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("single endpoint"), "{err}");
+    }
+
+    #[test]
+    fn kv_replay_idle_ttl_is_divided_by_speedup() {
+        let ttl = |kv: &str| {
+            kv_config(&format!("kv_bytes_per_token = 4\n{kv}"), "")
+                .unwrap()
+                .workload
+                .kv_replay
+                .unwrap()
+                .server_ttl_secs()
+                .unwrap()
+        };
+        assert_eq!(ttl("speedup = 0"), None);
+        assert_eq!(ttl("speedup = 2\nidle_ttl = \"600s\""), Some(300));
+        assert_eq!(ttl("idle_ttl = \"5m\""), Some(300));
+        // 21 / 0.7 is 30.000000000000004 in f64.
+        assert_eq!(ttl("speedup = 0.7\nidle_ttl = \"21s\""), Some(30));
+        assert_eq!(ttl("speedup = 3\nidle_ttl = \"3s\""), Some(1));
+        assert_eq!(ttl("speedup = 0.5\nidle_ttl = \"1500ms\""), Some(3));
+    }
+
+    #[test]
+    fn kv_replay_refuses_an_idle_ttl_it_cannot_send() {
+        for (kv, extra, want) in [
+            ("idle_ttl = \"0s\"", "", "idle_ttl must be > 0"),
+            ("speedup = 0\nidle_ttl = \"300s\"", "", "needs speedup > 0"),
+            (
+                "speedup = 3\nidle_ttl = \"100s\"",
+                "",
+                "idle_ttl / speedup is 33.333333333333336 s",
+            ),
+            (
+                "speedup = 10\nidle_ttl = \"5s\"",
+                "",
+                "idle_ttl / speedup is 0.5 s",
+            ),
+            ("idle_ttl = \"1500ms\"", "", "idle_ttl / speedup is 1.5 s"),
+            // Within the rounding tolerance of 0, so refused only as below 1.
+            (
+                "idle_ttl = \"1ns\"",
+                "",
+                "idle_ttl / speedup is 0.000000001 s",
+            ),
+            (
+                "speedup = 2\nidle_ttl = \"18000000000000002s\"",
+                "",
+                "between 1 and 9000000000000000",
+            ),
+            (
+                "idle_ttl = \"300s\"",
+                "[resp]\nmodule = \"largeobj\"",
+                "idle_ttl cannot be combined with [resp] module = \"largeobj\"",
+            ),
+        ] {
+            let err = kv_config(&format!("kv_bytes_per_token = 4\n{kv}"), extra)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{kv} {extra}: {err}");
+        }
+        // The same module without idle_ttl loads.
+        kv_config("kv_bytes_per_token = 4", "[resp]\nmodule = \"largeobj\"").unwrap();
     }
 
     #[test]
@@ -3278,6 +3399,19 @@ mod append_config_tests {
              client = \"vllm\"\nload_connections = 1\nstore_connections = 1\n\
              {extra}\n"
         ))
+    }
+
+    #[cfg(feature = "dma")]
+    #[test]
+    fn kv_replay_over_dma_refuses_idle_ttl() {
+        let err = dma_kv_config("speedup = 1\nidle_ttl = \"300s\"")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("idle_ttl cannot be combined with protocol = \"dma\""),
+            "{err}"
+        );
+        dma_kv_config("speedup = 1").unwrap();
     }
 
     #[cfg(feature = "dma")]

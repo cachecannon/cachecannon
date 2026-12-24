@@ -326,6 +326,42 @@ Each trace request runs on one connection, in three dependent steps:
    `:1059-1065`). An object that came back nil is therefore not written again
    by the request that found it missing.
 
+### Idle TTL
+
+With `idle_ttl` set (a duration in trace time, such as `"300s"`), an object
+expires on the server when no request has loaded or stored it for that long:
+
+- every `SET` is sent as `SET <key> <value> EX <ttl>`;
+- after the load, the lookup connection sends one pipeline of
+  `EXPIRE <key> <ttl>`, one per object it sent a `GET` for, and then the
+  request's stores. A request with no hit sends no `EXPIRE`. An `EXPIRE` that
+  answers 0, because the object expired or was evicted since its `GET`, is not
+  an error.
+
+Objects present after the first missing one are not loaded, so they get no
+`EXPIRE`. With `write_rule = "set-from-miss"` the request's `SET` restarts
+their TTL. With `"insert-if-absent"` nothing does, and they can expire although
+a request asked for them.
+
+`<ttl>` is `idle_ttl / speedup` seconds, because a request is due at its trace
+time divided by `speedup`. The server's TTL has one-second resolution, so
+config load refuses an `idle_ttl / speedup` that is not a whole number of
+seconds of at least 1 (`idle_ttl = "300s"` with `speedup = 7` is refused;
+with `speedup = 10` it sends 30). It also refuses `speedup = 0`, where trace
+time is ignored, `[resp] module = "largeobj"`, and `protocol = "dma"`.
+
+The `EXPIRE` pipeline is sent after the request's `ready_ns` is taken, so it is
+not in that request's lookup, load or ready time. The connection waits for the
+replies before the request's stores are sent or queued and before it takes the
+next request. That wait is in no store time. When no lookup connection is free
+it delays later requests, and is then part of their `schedule_lag` and `ready`.
+
+An `EXPIRE` pipeline that cannot be sent, times out, or gets an error reply
+fails the request: it counts in `kv_requests_failed`, has no `requests_out`
+row, and its stores are not sent. `EXPIRE` commands count in `requests_sent`,
+`responses_received`, `bytes_tx` and `bytes_rx`, and not in `kv_exists_count`
+(`exists` in the `kv_replay` results).
+
 ### Token accounting
 
 For a request with `input_tokens` prompt tokens whose first `h` chunks of

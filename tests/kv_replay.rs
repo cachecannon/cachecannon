@@ -224,6 +224,7 @@ fn kv_replay_rejects_a_hybrid_model() {
             store_connections: 0,
             load_connections: 0,
             store_queue: None,
+            idle_ttl: None,
         };
         cachecannon::kvreplay::geometry(&cfg).unwrap();
         std::fs::remove_file(&dense).unwrap();
@@ -2197,4 +2198,344 @@ fn dma_workload_request_timeout_counts_a_timeout() {
             server.log()
         );
     });
+}
+
+// ── idle_ttl ──────────────────────────────────────────────────────────────
+
+/// Request 1 stores chunks 1 to 4; request 2 hits chunks 1 and 2 and stores
+/// chunk 7; request 3 misses and stores chunk 9. 300 ms apart in trace time.
+fn idle_ttl_trace() -> Vec<kvtrace::Request> {
+    let ct = CHUNK_TOKENS;
+    vec![
+        request(1, 0, &[1, 2, 3, 4], 4 * ct),
+        request(2, 300, &[1, 2, 7], 3 * ct),
+        request(3, 600, &[9], ct),
+    ]
+}
+
+/// Replay [`idle_ttl_trace`] on `connections` connections with `kv_toml`,
+/// against a server that holds request 2's EXISTS until request 1's four
+/// SETs are answered (they may be queued on another connection).
+fn replay_idle_ttl_trace(
+    hooks: Hooks,
+    kv_toml: &str,
+    connections: usize,
+) -> (Server, Vec<common::kv::Row>) {
+    let server = Server::with_hooks(Hooks {
+        wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 4)],
+        ..hooks
+    });
+    let rows = replay_on(&server, &idle_ttl_trace(), kv_toml, connections);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let r2 = rows.iter().find(|r| r.req_id == 2).unwrap();
+    assert_eq!((r2.hit_chunks, r2.gets, r2.sets), (2, 2, 1), "{r2:?}");
+    assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+    assert_eq!(metrics::REQUEST_ERRORS.value(), 0);
+    (server, rows)
+}
+
+/// With `idle_ttl = "600s"` at `speedup = 2`: every SET carries `EX 300`,
+/// request 2's hit sends `EXPIRE <key> 300` for exactly chunks 1 and 2 on
+/// its lookup connection, after its GETs and before its SET, and the misses
+/// send none. The EXPIRE are counted as sent and received but not as EXISTS.
+fn assert_idle_ttl_case(kv_toml: &str, connections: usize, object_len: usize) {
+    let (server, _) = replay_idle_ttl_trace(
+        Hooks::default(),
+        &format!("speedup = 2\nidle_ttl = \"600s\"\n{kv_toml}"),
+        connections,
+    );
+    let log = server.log();
+    let mut sets: Vec<_> = log.iter().filter(|o| o.cmd == "SET").collect();
+    sets.sort_by_key(|o| o.key.clone());
+    let mut want: Vec<Vec<u8>> = [1, 2, 3, 4, 7, 9].map(|c| key(c, 0)).to_vec();
+    want.sort();
+    assert_eq!(sets.iter().map(|o| o.key.clone()).collect::<Vec<_>>(), want);
+    for set in &sets {
+        assert_eq!(set.args, ["EX", "300"], "{set:?}");
+    }
+    assert_eq!(server.value_len(&key(1, 0)), Some(object_len));
+
+    let expires: Vec<_> = log.iter().filter(|o| o.cmd == "EXPIRE").collect();
+    assert_eq!(
+        expires.iter().map(|o| o.key.clone()).collect::<Vec<_>>(),
+        vec![key(1, 0), key(2, 0)],
+        "{log:?}"
+    );
+    let at = |cmd: &str, chunk: u64, nth: usize| {
+        log.iter()
+            .enumerate()
+            .filter(|(_, o)| o.cmd == cmd && o.key == key(chunk, 0))
+            .nth(nth)
+            .unwrap_or_else(|| panic!("no {cmd} {chunk} #{nth}"))
+    };
+    let (exists_at, exists) = at("EXISTS", 1, 1);
+    let (last_get, _) = at("GET", 2, 0);
+    let (set7, _) = at("SET", 7, 0);
+    for (i, e) in log.iter().enumerate().filter(|(_, o)| o.cmd == "EXPIRE") {
+        assert_eq!(e.args, ["300"], "{e:?}");
+        assert_eq!(e.conn, exists.conn, "EXPIRE not on the lookup connection");
+        assert!(i > exists_at && i > last_get && i < set7, "{log:?}");
+    }
+
+    // 4 + 3 + 1 EXISTS; every command but the precheck's counted as sent.
+    assert_eq!(metrics::KV_EXISTS_COUNT.value(), 8);
+    let commands = log
+        .iter()
+        .filter(|o| matches!(o.cmd.as_str(), "EXISTS" | "GET" | "SET" | "EXPIRE"))
+        .count() as u64;
+    assert_eq!(commands, 8 + 2 + 6 + 2);
+    assert_eq!(metrics::REQUESTS_SENT.value(), commands);
+    assert_eq!(metrics::RESPONSES_RECEIVED.value(), commands);
+    // Bytes also count each connection's PING.
+    let bytes: usize = log
+        .iter()
+        .map(|o| {
+            let mut args = vec![o.cmd.len()];
+            if o.cmd != "PING" {
+                args.push(o.key.len());
+            }
+            if o.cmd == "SET" {
+                args.push(object_len);
+            }
+            args.extend(o.args.iter().map(String::len));
+            encoded_len(&args)
+        })
+        .sum();
+    assert_eq!(metrics::BYTES_TX.value(), bytes as u64);
+}
+
+/// Length of a RESP command whose arguments have the lengths `args`.
+fn encoded_len(args: &[usize]) -> usize {
+    let header = |n: usize| 1 + n.to_string().len() + 2;
+    header(args.len()) + args.iter().map(|&n| header(n) + n + 2).sum::<usize>()
+}
+
+/// [`assert_idle_ttl_case`] with `client = "lmcache"` storing inline, and
+/// objects of 64 B, below `ZC_VALUE_THRESHOLD` (copied `fire_set_ex`).
+#[test]
+fn kv_replay_idle_ttl_lmcache_copied() {
+    common::kv::isolated("kv_replay_idle_ttl_lmcache_copied", || {
+        assert_idle_ttl_case("", 1, 4 * CHUNK_TOKENS as usize);
+    });
+}
+
+/// [`assert_idle_ttl_case`] with `client = "lmcache"`, `store_connections = 1`
+/// and objects of 8192 B, above `ZC_VALUE_THRESHOLD` (zero-copy
+/// `fire_set_ex_with_guard`).
+#[test]
+fn kv_replay_idle_ttl_lmcache_zero_copy() {
+    common::kv::isolated("kv_replay_idle_ttl_lmcache_zero_copy", || {
+        assert_idle_ttl_case(
+            "kv_bytes_per_token = 512\nstore_connections = 1",
+            2,
+            512 * CHUNK_TOKENS as usize,
+        );
+    });
+}
+
+/// [`assert_idle_ttl_case`] with `client = "vllm"` and 64 B objects.
+#[test]
+fn kv_replay_idle_ttl_vllm_copied() {
+    common::kv::isolated("kv_replay_idle_ttl_vllm_copied", || {
+        assert_idle_ttl_case(
+            "client = \"vllm\"\nload_connections = 1\nstore_connections = 1",
+            3,
+            4 * CHUNK_TOKENS as usize,
+        );
+    });
+}
+
+/// [`assert_idle_ttl_case`] with `client = "vllm"` and 8192 B objects.
+#[test]
+fn kv_replay_idle_ttl_vllm_zero_copy() {
+    common::kv::isolated("kv_replay_idle_ttl_vllm_zero_copy", || {
+        assert_idle_ttl_case(
+            "kv_bytes_per_token = 512\nclient = \"vllm\"\nload_connections = 1\n\
+             store_connections = 1",
+            3,
+            512 * CHUNK_TOKENS as usize,
+        );
+    });
+}
+
+/// Without `idle_ttl`, the trace of [`assert_idle_ttl_case`] sends plain
+/// SET with no arguments after the value, and no EXPIRE.
+fn assert_no_idle_ttl(kv_toml: &str, connections: usize) {
+    let (server, _) = replay_idle_ttl_trace(
+        Hooks::default(),
+        &format!("speedup = 2\n{kv_toml}"),
+        connections,
+    );
+    let log = server.log();
+    let sets: Vec<_> = log.iter().filter(|o| o.cmd == "SET").collect();
+    assert_eq!(sets.len(), 6, "{log:?}");
+    for set in sets {
+        assert!(set.args.is_empty(), "{set:?}");
+    }
+    assert!(server.ops("EXPIRE").is_empty(), "{log:?}");
+}
+
+/// [`assert_no_idle_ttl`] with `client = "lmcache"` and 64 B objects.
+#[test]
+fn kv_replay_without_idle_ttl_lmcache_copied_sends_plain_set() {
+    common::kv::isolated(
+        "kv_replay_without_idle_ttl_lmcache_copied_sends_plain_set",
+        || assert_no_idle_ttl("", 1),
+    );
+}
+
+/// [`assert_no_idle_ttl`] with `client = "vllm"` and 8192 B objects.
+#[test]
+fn kv_replay_without_idle_ttl_vllm_zero_copy_sends_plain_set() {
+    common::kv::isolated(
+        "kv_replay_without_idle_ttl_vllm_zero_copy_sends_plain_set",
+        || {
+            assert_no_idle_ttl(
+                "kv_bytes_per_token = 512\nclient = \"vllm\"\nload_connections = 1\n\
+                 store_connections = 1",
+                3,
+            )
+        },
+    );
+}
+
+/// With `idle_ttl`, an EXPIRE answering 0 (the object expired or was evicted
+/// after its GET) does not fail the request: request 2 completes with its
+/// hit and its store.
+#[test]
+fn kv_replay_idle_ttl_expire_answering_zero_is_not_an_error() {
+    common::kv::isolated(
+        "kv_replay_idle_ttl_expire_answering_zero_is_not_an_error",
+        || {
+            let (server, _) = replay_idle_ttl_trace(
+                Hooks {
+                    expire_answers_zero: true,
+                    ..Default::default()
+                },
+                "speedup = 2\nidle_ttl = \"600s\"",
+                1,
+            );
+            assert_eq!(server.ops("EXPIRE"), vec![key(1, 0), key(2, 0)]);
+            assert_eq!(server.ops("SET").len(), 6);
+        },
+    );
+}
+
+/// With `idle_ttl`, a connection closed before its EXPIRE is answered fails
+/// the request, as a close during the load does: the server has answered
+/// its EXISTS and GETs, so it is not handed back to run again. The replay
+/// reconnects and finishes the other requests.
+#[test]
+fn kv_replay_idle_ttl_close_during_expire_fails_the_request() {
+    common::kv::isolated(
+        "kv_replay_idle_ttl_close_during_expire_fails_the_request",
+        || {
+            let server = Server::with_hooks(Hooks {
+                close_on_expire: Some(key(1, 0)),
+                ..Default::default()
+            });
+            let rows = replay(
+                &server,
+                &idle_ttl_trace(),
+                "speedup = 2\nidle_ttl = \"600s\"",
+            );
+            let ids: Vec<u64> = rows.iter().map(|r| r.req_id).collect();
+            assert_eq!(ids, [1, 3], "{rows:?}");
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 1);
+            // Request 2 ran once: its GETs and its EXPIRE were sent once, and
+            // its SET never.
+            assert_eq!(server.ops("GET"), vec![key(1, 0), key(2, 0)]);
+            assert_eq!(server.ops("EXPIRE"), vec![key(1, 0)]);
+            assert!(!server.sets().contains(&key(7, 0)), "{:?}", server.log());
+        },
+    );
+}
+
+/// With `idle_ttl`, the wait for the EXPIRE replies is in neither the
+/// request's ready time nor its store time. With one connection it delays the
+/// next request, whose schedule lag and ready time include it.
+#[test]
+fn kv_replay_idle_ttl_expire_wait_is_not_in_ready_time() {
+    common::kv::isolated(
+        "kv_replay_idle_ttl_expire_wait_is_not_in_ready_time",
+        || {
+            let hold = Duration::from_secs(3);
+            let (_, rows) = replay_idle_ttl_trace(
+                Hooks {
+                    delay_expire: Some((key(1, 0), hold)),
+                    ..Default::default()
+                },
+                "connection.request_timeout = \"20s\"\nspeedup = 2\nidle_ttl = \"600s\"",
+                1,
+            );
+            let hold = hold.as_nanos() as u64;
+            let row = |id| rows.iter().find(|r| r.req_id == id).unwrap();
+            let r2 = row(2);
+            assert!(r2.ready_ns < hold && r2.store_ns < hold, "{r2:?}");
+            // Request 3 is due 150 ms after request 2.
+            let r3 = row(3);
+            let lag = r3.lag_ns.unwrap();
+            assert!(lag > hold / 2 && r3.ready_ns >= lag, "{r3:?}");
+        },
+    );
+}
+
+/// With `idle_ttl`, answered EXPIRE leave nothing in the connection's
+/// deadline queue: a request sent on it more than `request_timeout` later
+/// does not time out.
+#[test]
+fn kv_replay_idle_ttl_answered_expire_do_not_time_out_later() {
+    common::kv::isolated(
+        "kv_replay_idle_ttl_answered_expire_do_not_time_out_later",
+        || {
+            let ct = CHUNK_TOKENS;
+            let server = Server::default();
+            let rows = replay(
+                &server,
+                &[
+                    request(1, 0, &[1, 2, 3, 4], 4 * ct),
+                    request(2, 300, &[1, 2, 3, 4], 4 * ct),
+                    request(3, 6300, &[9], ct),
+                ],
+                "connection.request_timeout = \"3s\"\nspeedup = 1\nidle_ttl = \"600s\"",
+            );
+            assert_eq!(server.ops("EXPIRE").len(), 4);
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert_eq!(metrics::REQUEST_TIMEOUTS.value(), 0);
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+        },
+    );
+}
+
+/// With `idle_ttl`, an error reply to an EXPIRE fails the request before its
+/// store, and the connection takes the next request.
+#[test]
+fn kv_replay_idle_ttl_expire_error_reply_fails_the_request() {
+    common::kv::isolated(
+        "kv_replay_idle_ttl_expire_error_reply_fails_the_request",
+        || {
+            let server = Server::with_hooks(Hooks {
+                error_on_expire: Some(key(1, 0)),
+                ..Default::default()
+            });
+            let rows = replay(
+                &server,
+                &idle_ttl_trace(),
+                "speedup = 2\nidle_ttl = \"600s\"",
+            );
+            let ids: Vec<u64> = rows.iter().map(|r| r.req_id).collect();
+            assert_eq!(ids, [1, 3], "{rows:?}");
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 1);
+            assert_eq!(metrics::REQUEST_ERRORS.value(), 1);
+            let log = server.log();
+            assert!(!server.sets().contains(&key(7, 0)), "{log:?}");
+            let conn = |cmd: &str, chunk| {
+                log.iter()
+                    .find(|o| o.cmd == cmd && o.key == key(chunk, 0))
+                    .unwrap()
+                    .conn
+            };
+            assert_eq!(conn("SET", 9), conn("EXPIRE", 1), "{log:?}");
+        },
+    );
 }

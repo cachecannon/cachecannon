@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `x25519`, `secp256r1`, `secp384r1` and `x25519mlkem768` (TLS 1.3 only). Config load rejects an
   unknown name, an empty list, a repeated name, and the key without `tls = true`. Unset keeps the
   0.2.0 behaviour. (#318)
+- `[workload.kv_replay] idle_ttl` gives every object the replay stores an expiry that restarts when a
+  request reads the object. It is a duration in trace time: the server is sent
+  `idle_ttl / speedup` seconds, as `SET <key> <value> EX <ttl>` for each store and, after a
+  request's load, as one `EXPIRE <key> <ttl>` for each object the request sent a `GET` for. Config
+  load refuses a zero `idle_ttl`, `speedup = 0`, an `idle_ttl / speedup` that is not a whole number
+  of seconds of at least 1, `[resp] module = "largeobj"` and `protocol = "dma"`. An
+  `EXPIRE` that fails, other than by answering 0, fails the request before its stores are sent.
+  Unset (the default), the replay sends the same commands as before. (#324)
 
 ### Changed
 - `[workload.trace_replay]` refuses at startup a trace with no `timestamp` column, a `timestamp`
@@ -25,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error; earlier versions replayed a row with a null `obj_id` or `obj_size` using an unspecified
   id or size. The checks come from cachesim's `cachetrace` reader, which this release depends on
   at a newer commit. (#323)
+- Breaking (library): the public `config::KvReplay` gains `idle_ttl`, so code that builds it with a
+  struct literal must add it. (#324)
 
 ### Fixed
 - With `tls = true`, a run opens its first connection about 18 ms sooner on Linux. 0.2.0 opened
