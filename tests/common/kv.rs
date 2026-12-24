@@ -142,6 +142,10 @@ pub struct Hooks {
     /// Shut down the connection that sends the first EXPIRE of this key,
     /// without replying.
     pub close_on_expire: Option<Vec<u8>>,
+    /// Hold the reply to the first EXPIRE of this key this long.
+    pub delay_expire: Option<(Vec<u8>, Duration)>,
+    /// Answer the first EXPIRE of this key with an error.
+    pub error_on_expire: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -522,7 +526,19 @@ fn serve(stream: TcpStream, conn: usize, shared: Arc<Shared>) {
                     let _ = writer.shutdown(std::net::Shutdown::Both);
                     return;
                 }
+                ("EXPIRE", _) if st.hooks.error_on_expire.as_ref() == Some(&key) => {
+                    st.hooks.error_on_expire = None;
+                    b"-ERR injected\r\n".to_vec()
+                }
                 ("EXPIRE", _) => {
+                    if st
+                        .hooks
+                        .delay_expire
+                        .as_ref()
+                        .is_some_and(|(k, _)| *k == key)
+                    {
+                        delay = st.hooks.delay_expire.take().map(|(_, d)| d);
+                    }
                     let found = st.store.contains_key(&key) && !st.hooks.expire_answers_zero;
                     format!(":{}\r\n", u8::from(found)).into_bytes()
                 }

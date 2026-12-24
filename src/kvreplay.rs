@@ -28,8 +28,9 @@
 //! With `store_connections` set, step 3 leaves the connection: the request's
 //! SETs are queued on its worker once the load has finished and are sent, in
 //! queue order, by one of the worker's store connections, which send nothing
-//! else. The connection that looked up and loaded takes the next request at
-//! once, as an engine whose loads and saves run on separate threads does. A
+//! else. The connection that looked up and loaded takes the next request
+//! without waiting for the store, as an engine whose loads and saves run on
+//! separate threads does. A
 //! request is finished, and its samples and `requests_out` row recorded, when
 //! its store has finished, or at once when it has nothing to store or its
 //! store was dropped at a full queue (`store_queue`). A store queued after its
@@ -68,6 +69,11 @@
 //! that asked for it, and sets it to present when a store of the block
 //! finishes. The replay's lookup connections send their EXISTS concurrently,
 //! and every request sends its own.
+//!
+//! With `idle_ttl` set, under either `client`, every SET carries `EX`, and
+//! between the load and the store the connection that did the lookup sends
+//! one pipeline of EXPIRE for the objects whose GETs were sent and waits for
+//! its replies (`refresh`).
 //!
 //! Token accounting is in [`cached_tokens`].
 //!
@@ -620,8 +626,9 @@ struct Outcome {
 enum Failure {
     /// The connection must be dropped.
     Disconnect(DisconnectReason),
-    /// The server answered the lookup with an error, or the lookup could not
-    /// be sent; the connection is still usable.
+    /// The server answered the lookup or the EXPIRE pipeline (`idle_ttl`)
+    /// with an error, or one of them could not be sent; the connection is
+    /// still usable.
     Request,
     /// The connection was closed before the server answered any operation of
     /// the request, as when the server closes an idle connection. Nothing was
@@ -2610,7 +2617,9 @@ mod tests {
     /// `server_ttl_secs` accepts.
     #[test]
     fn an_expire_fits_the_lookup_send_pool_sizing() {
-        let max_ttl_digits = (i64::MAX / 1000).to_string().len();
+        let max_ttl_digits = crate::config::KvReplay::MAX_SERVER_TTL_SECS
+            .to_string()
+            .len();
         for key_len in [1, 19, 23, 99, 100, 999, 1000, 9999] {
             let expire = expire_len(key_len, max_ttl_digits);
             assert!(

@@ -124,9 +124,9 @@ RDMA commands. It also refuses `[workload.append]`. The append writers send
 plain `SET`, which replaces the module's keys with strings, and later
 `BLOB.TCP_GET`s of those keys answer `WRONGTYPE`. `[workload.kv_replay]` is
 accepted: its GETs and SETs use the module's commands under both `client`
-settings, and its lookups send `EXISTS`. The RESP workload sends no TTL, so
-every SET is the three-argument form `BLOB.TCP_SET` accepts; config load
-refuses `[workload.kv_replay] idle_ttl` with this module for that reason.
+settings, and its lookups send `EXISTS`. With this module every SET is sent in
+the three-argument form `BLOB.TCP_SET key value`, which has no TTL, so config
+load refuses `[workload.kv_replay] idle_ttl`.
 
 ### Connection Settings
 
@@ -397,7 +397,8 @@ client = "lmcache"
 # send SETs. 0 (the default) runs each trace request's lookup, load and store
 # in order on one connection. Above 0, a request's SETs are queued on its
 # worker once its load has finished and sent by one of the worker's store
-# connections, so the connection that loaded starts its next request at once.
+# connections, so the connection that loaded starts its next request without
+# waiting for the store.
 # Each worker needs at least one store connection and one other.
 # client = "vllm": store-priority connections, which take the oldest queued
 # SET, or the oldest queued GET when no SET is queued.

@@ -511,10 +511,15 @@ pub struct KvReplay {
 }
 
 impl KvReplay {
+    /// The largest TTL accepted, in seconds. Valkey refuses one whose expiry
+    /// time (now plus the TTL, in milliseconds) overflows an i64; this is
+    /// below that for any current time.
+    pub(crate) const MAX_SERVER_TTL_SECS: u64 = 9_000_000_000_000_000;
+
     /// The TTL sent to the server, in seconds: `idle_ttl / speedup`. `None`
     /// when `idle_ttl` is unset. `Err` when it cannot be sent as it is:
     /// with `speedup = 0`, or when the quotient is not a whole number of
-    /// seconds of at least 1.
+    /// seconds between 1 and [`Self::MAX_SERVER_TTL_SECS`].
     pub fn server_ttl_secs(&self) -> Result<Option<u64>, String> {
         let Some(ttl) = self.idle_ttl else {
             return Ok(None);
@@ -534,13 +539,11 @@ impl KvReplay {
         // A trace-time TTL that divides evenly can still land a few ulps off
         // a whole number (21s / 0.7 is 30.000000000000004).
         let exact = (secs - whole).abs() <= 1e-9 * whole.max(1.0);
-        // Valkey refuses an EX above i64::MAX / 1000 ("invalid expire time").
-        let max = (i64::MAX / 1000) as f64;
-        if !exact || whole < 1.0 || whole > max {
+        if !exact || whole < 1.0 || whole > Self::MAX_SERVER_TTL_SECS as f64 {
             return Err(format!(
                 "idle_ttl / speedup is {secs} s, which must be a whole number of seconds \
                  between 1 and {} (the server TTL has one-second resolution)",
-                i64::MAX / 1000
+                Self::MAX_SERVER_TTL_SECS
             ));
         }
         Ok(Some(whole as u64))
@@ -2243,9 +2246,9 @@ mod validation_tests {
                 "idle_ttl / speedup is 0.000000001 s",
             ),
             (
-                "speedup = 0.000001\nidle_ttl = \"10000000000000s\"",
+                "speedup = 2\nidle_ttl = \"18000000000000002s\"",
                 "",
-                "between 1 and 9223372036854775",
+                "between 1 and 9000000000000000",
             ),
             (
                 "idle_ttl = \"300s\"",

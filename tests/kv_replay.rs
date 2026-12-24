@@ -2286,6 +2286,28 @@ fn assert_idle_ttl_case(kv_toml: &str, connections: usize, object_len: usize) {
     assert_eq!(commands, 8 + 2 + 6 + 2);
     assert_eq!(metrics::REQUESTS_SENT.value(), commands);
     assert_eq!(metrics::RESPONSES_RECEIVED.value(), commands);
+    // Bytes also count each connection's PING.
+    let bytes: usize = log
+        .iter()
+        .map(|o| {
+            let mut args = vec![o.cmd.len()];
+            if o.cmd != "PING" {
+                args.push(o.key.len());
+            }
+            if o.cmd == "SET" {
+                args.push(object_len);
+            }
+            args.extend(o.args.iter().map(String::len));
+            encoded_len(&args)
+        })
+        .sum();
+    assert_eq!(metrics::BYTES_TX.value(), bytes as u64);
+}
+
+/// Length of a RESP command whose arguments have the lengths `args`.
+fn encoded_len(args: &[usize]) -> usize {
+    let header = |n: usize| 1 + n.to_string().len() + 2;
+    header(args.len()) + args.iter().map(|&n| header(n) + n + 2).sum::<usize>()
 }
 
 /// [`assert_idle_ttl_case`] with `client = "lmcache"` storing inline, and
@@ -2425,6 +2447,95 @@ fn kv_replay_idle_ttl_close_during_expire_fails_the_request() {
             assert_eq!(server.ops("GET"), vec![key(1, 0), key(2, 0)]);
             assert_eq!(server.ops("EXPIRE"), vec![key(1, 0)]);
             assert!(!server.sets().contains(&key(7, 0)), "{:?}", server.log());
+        },
+    );
+}
+
+/// With `idle_ttl`, the wait for the EXPIRE replies is in neither the
+/// request's ready time nor its store time. With one connection it delays the
+/// next request, whose schedule lag and ready time include it.
+#[test]
+fn kv_replay_idle_ttl_expire_wait_is_not_in_ready_time() {
+    common::kv::isolated(
+        "kv_replay_idle_ttl_expire_wait_is_not_in_ready_time",
+        || {
+            let hold = Duration::from_secs(3);
+            let (_, rows) = replay_idle_ttl_trace(
+                Hooks {
+                    delay_expire: Some((key(1, 0), hold)),
+                    ..Default::default()
+                },
+                "connection.request_timeout = \"20s\"\nspeedup = 2\nidle_ttl = \"600s\"",
+                1,
+            );
+            let hold = hold.as_nanos() as u64;
+            let row = |id| rows.iter().find(|r| r.req_id == id).unwrap();
+            let r2 = row(2);
+            assert!(r2.ready_ns < hold && r2.store_ns < hold, "{r2:?}");
+            // Request 3 is due 150 ms after request 2.
+            let r3 = row(3);
+            let lag = r3.lag_ns.unwrap();
+            assert!(lag > hold / 2 && r3.ready_ns >= lag, "{r3:?}");
+        },
+    );
+}
+
+/// With `idle_ttl`, answered EXPIRE leave nothing in the connection's
+/// deadline queue: a request sent on it more than `request_timeout` later
+/// does not time out.
+#[test]
+fn kv_replay_idle_ttl_answered_expire_do_not_time_out_later() {
+    common::kv::isolated(
+        "kv_replay_idle_ttl_answered_expire_do_not_time_out_later",
+        || {
+            let ct = CHUNK_TOKENS;
+            let server = Server::default();
+            let rows = replay(
+                &server,
+                &[
+                    request(1, 0, &[1, 2, 3, 4], 4 * ct),
+                    request(2, 300, &[1, 2, 3, 4], 4 * ct),
+                    request(3, 6300, &[9], ct),
+                ],
+                "connection.request_timeout = \"3s\"\nspeedup = 1\nidle_ttl = \"600s\"",
+            );
+            assert_eq!(server.ops("EXPIRE").len(), 4);
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert_eq!(metrics::REQUEST_TIMEOUTS.value(), 0);
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+        },
+    );
+}
+
+/// With `idle_ttl`, an error reply to an EXPIRE fails the request before its
+/// store, and the connection takes the next request.
+#[test]
+fn kv_replay_idle_ttl_expire_error_reply_fails_the_request() {
+    common::kv::isolated(
+        "kv_replay_idle_ttl_expire_error_reply_fails_the_request",
+        || {
+            let server = Server::with_hooks(Hooks {
+                error_on_expire: Some(key(1, 0)),
+                ..Default::default()
+            });
+            let rows = replay(
+                &server,
+                &idle_ttl_trace(),
+                "speedup = 2\nidle_ttl = \"600s\"",
+            );
+            let ids: Vec<u64> = rows.iter().map(|r| r.req_id).collect();
+            assert_eq!(ids, [1, 3], "{rows:?}");
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 1);
+            assert_eq!(metrics::REQUEST_ERRORS.value(), 1);
+            let log = server.log();
+            assert!(!server.sets().contains(&key(7, 0)), "{log:?}");
+            let conn = |cmd: &str, chunk| {
+                log.iter()
+                    .find(|o| o.cmd == cmd && o.key == key(chunk, 0))
+                    .unwrap()
+                    .conn
+            };
+            assert_eq!(conn("SET", 9), conn("EXPIRE", 1), "{log:?}");
         },
     );
 }
