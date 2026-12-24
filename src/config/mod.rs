@@ -512,14 +512,14 @@ pub struct KvReplay {
 
 impl KvReplay {
     /// The largest TTL accepted, in seconds. Valkey refuses one whose expiry
-    /// time (now plus the TTL, in milliseconds) overflows an i64; this is
-    /// below that for any current time.
+    /// time (now plus the TTL, in milliseconds) overflows an i64; this leaves
+    /// 2.2e17 ms for the current time.
     pub(crate) const MAX_SERVER_TTL_SECS: u64 = 9_000_000_000_000_000;
 
     /// The TTL sent to the server, in seconds: `idle_ttl / speedup`. `None`
     /// when `idle_ttl` is unset. `Err` when it cannot be sent as it is:
     /// with `speedup = 0`, or when the quotient is not a whole number of
-    /// seconds between 1 and [`Self::MAX_SERVER_TTL_SECS`].
+    /// seconds between 1 and 9e15 (`MAX_SERVER_TTL_SECS`).
     pub fn server_ttl_secs(&self) -> Result<Option<u64>, String> {
         let Some(ttl) = self.idle_ttl else {
             return Ok(None);
