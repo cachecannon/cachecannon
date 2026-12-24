@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load refuses a zero `idle_ttl`, `speedup = 0`, an `idle_ttl / speedup` that is not a whole number
   of seconds of at least 1, `[resp] module = "largeobj"` and `protocol = "dma"`. An
   `EXPIRE` that fails, other than by answering 0, fails the request before its stores are sent.
-  Unset (the default), the replay sends the same commands as before.
+  Unset (the default), the replay sends the same commands as before. (#324)
 
 ### Changed
 - `[workload.trace_replay]` refuses at startup a trace with no `timestamp` column, a `timestamp`
@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   id or size. The checks come from cachesim's `cachetrace` reader, which this release depends on
   at a newer commit. (#323)
 - Breaking (library): the public `config::KvReplay` gains `idle_ttl`, so code that builds it with a
-  struct literal must add it.
+  struct literal must add it. (#324)
 
 ### Fixed
 - With `tls = true`, a run opens its first connection about 18 ms sooner on Linux. 0.2.0 opened
