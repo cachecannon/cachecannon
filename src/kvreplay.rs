@@ -2713,14 +2713,7 @@ mod tests {
             std::process::id()
         ));
         let mut w = kvtrace::RequestWriter::create(&path, 16, 1).unwrap();
-        w.write(&Request {
-            timestamp: 0,
-            req_id: 1,
-            input_tokens: 16,
-            output_tokens: 1,
-            chunks: vec![1],
-            session_id: None,
-        })
+        w.write(&Request::new(0, 1, 16, 1, vec![1]))
         .unwrap();
         w.finish().unwrap();
         let mut c = cfg(Some(4));
@@ -2759,14 +2752,7 @@ mod tests {
             std::process::id()
         ));
         let mut w = kvtrace::RequestWriter::create(&path, 16, 1).unwrap();
-        w.write(&Request {
-            timestamp: 7,
-            req_id: 1,
-            input_tokens: 16,
-            output_tokens: 1,
-            chunks: vec![1],
-            session_id: None,
-        })
+        w.write(&Request::new(7, 1, 16, 1, vec![1]))
         .unwrap();
         w.finish().unwrap();
         let mut c = cfg(Some(4));
@@ -2808,14 +2794,7 @@ mod tests {
         });
         let store = |id: u64| {
             Rc::new(StoreTasks {
-                req: Request {
-                    timestamp: 0,
-                    req_id: id,
-                    input_tokens: 64,
-                    output_tokens: 1,
-                    chunks: vec![1, 2, 3, 4],
-                    session_id: None,
-                },
+                req: Request::new(0, id, 64, 1, vec![1, 2, 3, 4]),
                 lag_ns: None,
                 outcome: RefCell::new(Outcome::default()),
                 s: Rc::clone(&s),

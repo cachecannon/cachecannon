@@ -587,14 +587,13 @@ fn serve(stream: TcpStream, conn: usize, shared: Arc<Shared>) {
 /// A trace request: `chunks` full chunks of [`CHUNK_TOKENS`], arriving at
 /// `timestamp_ms`, with `input_tokens` prompt tokens.
 pub fn request(req_id: u64, timestamp_ms: i64, chunks: &[u64], input_tokens: u32) -> Request {
-    Request {
-        timestamp: timestamp_ms * 1_000_000,
+    Request::new(
+        timestamp_ms * 1_000_000,
         req_id,
         input_tokens,
-        output_tokens: 1,
-        chunks: chunks.to_vec(),
-        session_id: None,
-    }
+        1,
+        chunks.to_vec(),
+    )
 }
 
 /// A file under the temp directory unique to this process.

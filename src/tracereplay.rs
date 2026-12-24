@@ -904,14 +904,9 @@ mod tests {
     use super::*;
 
     fn entry(op: Option<u8>, size: u32) -> TraceEntry {
-        TraceEntry {
-            timestamp: 0,
-            obj_id: 7,
-            obj_size: size,
-            next_access_vtime: -1,
-            op,
-            ttl: None,
-        }
+        let mut e = TraceEntry::new(0, 7, size);
+        e.op = op;
+        e
     }
 
     #[test]
@@ -1118,14 +1113,9 @@ mod tests {
         ));
         let mut w = cachetrace::TraceWriter::create(&path, 16).unwrap();
         for id in 0..200u64 {
-            w.write(&TraceEntry {
-                timestamp: id as i64,
-                obj_id: id,
-                obj_size: 8,
-                next_access_vtime: -1,
-                op: Some(1),
-                ttl: None,
-            })
+            let mut e = TraceEntry::new(id as i64, id, 8);
+            e.op = Some(1);
+            w.write(&e)
             .unwrap();
         }
         w.finish().unwrap();

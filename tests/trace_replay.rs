@@ -180,14 +180,9 @@ fn serve(stream: TcpStream, conn: usize, server: &Server) {
 
 /// A trace row: `op` is a libCacheSim op code, `None` for a row without one.
 fn row(ts: i64, obj_id: u64, size: u32, op: Option<u8>) -> TraceEntry {
-    TraceEntry {
-        timestamp: ts,
-        obj_id,
-        obj_size: size,
-        next_access_vtime: -1,
-        op,
-        ttl: None,
-    }
+    let mut e = TraceEntry::new(ts, obj_id, size);
+    e.op = op;
+    e
 }
 
 const GET: Option<u8> = Some(1);

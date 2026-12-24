@@ -2056,14 +2056,7 @@ mod tests {
             std::process::id()
         ));
         let mut w = kvtrace::RequestWriter::create(&path, 16, 1).unwrap();
-        w.write(&kvtrace::Request {
-            timestamp: 0,
-            req_id: 1,
-            input_tokens: 16,
-            output_tokens: 1,
-            chunks: vec![1],
-            session_id: None,
-        })
+        w.write(&kvtrace::Request::new(0, 1, 16, 1, vec![1]))
         .unwrap();
         w.finish().unwrap();
         let kv_cfg = crate::config::KvReplay {
