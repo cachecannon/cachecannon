@@ -122,7 +122,7 @@ pub(crate) use dma::drive_dma;
 /// completed; see `docs/reference.md` "KV-cache replay" for the columns.
 pub const REQUESTS_OUT_HEADER: &str = "req_id,timestamp_ns,lag_ns,input_tokens,chunks,\
 lookup_hit_chunks,hit_chunks,cached_tokens,new_tokens,gets,get_nil,sets,lookup_ns,load_ns,\
-store_ns,recorded,store_queue_ns,ready_ns,store_dropped";
+store_ns,recorded,store_queue_ns,ready_ns,store_dropped,local_chunks,gpu_skip_chunks,exists";
 
 /// Trace requests the reader thread may hold ready ahead of the replay.
 /// The replay holds at most this many requests in the channel, plus one in
@@ -164,6 +164,10 @@ pub struct KvReplay {
     /// `idle_ttl / speedup` in seconds: every SET carries `EX` with it and a
     /// hit sends `EXPIRE` with it. `None` without `idle_ttl`.
     ttl_secs: Option<u64>,
+    /// Send LMCache's second EXISTS round ([`second_round`]): `client =
+    /// "lmcache"` and a version 2 trace whose recorded write policy is
+    /// write-through or absent.
+    second_round: bool,
     /// When trace time 0 is, set by the runner as warmup starts.
     start: OnceLock<Instant>,
     /// Requests finished, replayed or failed.
@@ -197,6 +201,15 @@ impl KvReplay {
         };
         let mapper = ObjectMapper::new(&geometry, chunk_tokens)
             .map_err(|e| format!("kv_replay geometry: {e}"))?;
+        let filtered = match reader.tiers() {
+            Some(tiers) => {
+                check_tiers_geometry(&cfg.trace, &tiers.geometry, &geometry)?;
+                Some(write_policy(reader.metadata()))
+            }
+            None => None,
+        };
+        let second_round = cfg.client == KvClient::Lmcache
+            && filtered.as_ref().is_some_and(|policy| policy.is_none_or(|p| p == WRITE_THROUGH));
 
         let object_size = mapper.max_object_size();
         if object_size == 0 || object_size > crate::runner::VALUE_POOL_SIZE as u64 {
@@ -234,6 +247,9 @@ impl KvReplay {
                 format!("open-loop at {}x", cfg.speedup)
             },
             write_rule = cfg.write_rule.as_str(),
+            version = reader.version(),
+            write_policy = filtered.flatten().unwrap_or("none recorded"),
+            second_exists_round = second_round,
             "kv replay trace opened"
         );
 
@@ -256,6 +272,7 @@ impl KvReplay {
             store_queue: cfg.store_queue,
             max_objects,
             ttl_secs,
+            second_round,
             start: OnceLock::new(),
             finished: AtomicUsize::new(0),
             fatal_error: OnceLock::new(),
@@ -415,7 +432,7 @@ impl KvReplay {
         let mut w = log.lock().unwrap();
         if let Err(e) = writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             req.req_id,
             req.timestamp,
             lag,
@@ -435,6 +452,9 @@ impl KvReplay {
             queue,
             o.ready_ns,
             u8::from(o.store_dropped),
+            req.local_chunks,
+            req.gpu_skip_chunks,
+            o.exists,
         ) {
             tracing::error!("kv_replay requests_out: {e}");
         }
@@ -547,6 +567,48 @@ pub fn geometry(cfg: &crate::config::KvReplay) -> Result<Geometry, String> {
         .sharding()
         .map_err(|e| format!("kv_replay geometry: {e}"))?;
     Ok(geometry)
+}
+
+/// Footer key of a version 2 trace's write policy. No cachesim commit up to
+/// 1e3496e writes it: those files are write-through, which is what its
+/// absence means here.
+pub const KEY_TIERS_WRITE_POLICY: &str = "kvtrace.tiers.write_policy";
+const WRITE_THROUGH: &str = "write-through";
+
+/// The write policy a version 2 trace records under
+/// [`KEY_TIERS_WRITE_POLICY`], if it records one.
+fn write_policy(metadata: &std::collections::BTreeMap<String, String>) -> Option<&str> {
+    metadata.get(KEY_TIERS_WRITE_POLICY).map(String::as_str)
+}
+
+/// Refuse a version 2 trace whose recorded geometry gives other objects or
+/// sizes than the config's: `cachesim kv tiers` converted its byte
+/// capacities to chunks with the recorded one (cachesim
+/// `docs/design/local-tiers.md`, "What each consumer must do").
+fn check_tiers_geometry(
+    trace: &std::path::Path,
+    recorded: &kvtrace::TiersGeometry,
+    config: &Geometry,
+) -> Result<(), String> {
+    let err = |e: kvtrace::Error| format!("kv_replay trace {}: {e}", trace.display());
+    if recorded.sizes_match(config).map_err(err)? {
+        return Ok(());
+    }
+    let sharding = config.sharding().map_err(err)?;
+    Err(format!(
+        "kv_replay trace {}: the geometry recorded under kvtrace.tiers.geometry          (kv_bytes_per_token {}, mla {}, tp {}: {} ranks of {} KV bytes per token) differs from          the config's (kv_bytes_per_token {}, mla {}, tp {}: {} ranks of {} KV bytes per token);          the filter sized its tiers with the recorded one, so set the config to match it",
+        trace.display(),
+        recorded.kv_bytes_per_token,
+        recorded.mla,
+        recorded.tp,
+        recorded.ranks,
+        recorded.kv_bytes_per_token_per_rank,
+        config.sizes.kv_bytes_per_token,
+        config.sizes.mla,
+        config.tp,
+        sharding.ranks,
+        sharding.kv_per_token,
+    ))
 }
 
 /// See [`KvReplay::dma_buffer_capacity`].
