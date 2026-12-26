@@ -331,10 +331,8 @@ file replays as before. In a version 2 file:
   run starts, with an error naming both.
 
 The filter's tiers are write-through, and a version 2 file records no write
-policy. A filter with a write-back policy would make `local_chunks` the GPU
-hit rather than an LMCache hit, and the second `EXISTS` round would not
-apply; kvtrace requires a new format version for such a change, which this
-replay would refuse.
+policy. A write policy that changed how a file must be read would require a
+new kvtrace format version, which this replay refuses.
 
 `requests_out` has `local_chunks`, `gpu_skip_chunks` and `exists` columns
 for every file (0 for the first two in version 1).
