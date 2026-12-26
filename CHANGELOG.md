@@ -23,8 +23,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of seconds of at least 1, `[resp] module = "largeobj"` and `protocol = "dma"`. An
   `EXPIRE` that fails, other than by answering 0, fails the request before its stores are sent.
   Unset (the default), the replay sends the same commands as before. (#324)
+- `[workload.kv_replay]` replays kvtrace format version 2 traces, which `cachesim kv tiers` writes
+  after filtering a request trace through vLLM's GPU prefix cache and LMCache's CPU and disk tiers
+  (cachesim `docs/design/local-tiers.md`). Only the chunks that reach the remote store are looked
+  up, no `GET` (and with `idle_ttl` no `EXPIRE`) is sent for the chunks the GPU holds, and the
+  chunks served locally count as cached tokens. A request served entirely by the local tiers
+  counts as a request with its local chunks cached, not in `no_full_chunk`. With
+  `client = "lmcache"`, a request with a local hit sends LMCache's second round of `EXISTS`, one
+  per object it loads, before its `GET`s; `client = "vllm"` does not. A version 2 trace whose
+  recorded geometry differs from the config's is refused when the run starts, naming both. A
+  version 1 trace replays as before.
 
 ### Changed
+- `[workload.kv_replay] requests_out` has three more columns at the end of each row:
+  `local_chunks`, `gpu_skip_chunks` and `exists` (the `EXISTS` the request sent). For a version 1
+  trace the first two are 0. A script that reads columns by position keeps working; one that
+  checks the column count does not.
+- `[workload.trace_replay]` reads cachetrace's optional `key_size` and `value_size` columns. A
+  trace that has either with a type other than UInt32 is refused at startup, and a row where both
+  are set and do not sum to `obj_size`, or where either alone exceeds it, stops the replay with a
+  read error. A trace without the columns replays as before, and a SET still sends `obj_size`
+  bytes as the value.
 - `[workload.trace_replay]` refuses at startup a trace with no `timestamp` column, a `timestamp`
   column that is not a nanosecond Timestamp, a `next_access_vtime` column that is not Int64, or a
   `ttl` column that is neither Int32 nor of Null type (pyarrow's type for an all-null column).
