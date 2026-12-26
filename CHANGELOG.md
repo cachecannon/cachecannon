@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - hdf5-metno is updated from 0.13.0 to 0.15.5 for RUSTSEC-2026-0719 (stack buffer overflow in
   `Datatype::to_descriptor` reading an enum datatype from a file, controllable by the file's
   author). It affects only `--features search` builds, which 0.0.23 and later can make; release
-  packages are built without `search` and never contained the vulnerable code.
+  packages are built without `search` and never contained the vulnerable code. (#325)
 
 ### Fixed
 - With `tls = true`, a run opens its first connection about 18 ms sooner on Linux. 0.2.0 opened
