@@ -87,7 +87,7 @@ ringline-redis = "0.7.0"
 ringline-memcache = "0.7.1"
 ringline-ping = "0.6.0"
 # `search` feature only: ann-benchmarks HDF5 datasets (static build, no system libhdf5)
-hdf5-metno = { version = "0.13", features = ["static"], optional = true }
+hdf5-metno = { version = "0.15.5", features = ["static"], optional = true }
 ndarray = { version = "0.17", optional = true }
 
 # `dma` feature only.
