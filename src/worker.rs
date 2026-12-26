@@ -4615,8 +4615,8 @@ mod routed_tests {
         let q = RoutedQueues::new(&[3, 1], 1);
         let (a_wakes, a) = task();
         let (b_wakes, b) = task();
-        let mut wait_a = Box::pin(q.wait(0));
-        let mut wait_b = Box::pin(q.wait(0));
+        let mut wait_a = std::pin::pin!(q.wait(0));
+        let mut wait_b = std::pin::pin!(q.wait(0));
         assert!(
             wait_a
                 .as_mut()
@@ -4647,13 +4647,13 @@ mod routed_tests {
         let q = RoutedQueues::new(&[2], 1);
         let (a_wakes, a) = task();
         let (b_wakes, b) = task();
-        let mut wait_a = Box::pin(q.wait(0));
+        let mut wait_a = std::pin::pin!(q.wait(0));
         let mut cx_a = Context::from_waker(&a);
         // Polled three times without a push, as when its timer fires.
         for _ in 0..3 {
             assert!(wait_a.as_mut().poll(&mut cx_a).is_pending());
         }
-        let mut wait_b = Box::pin(q.wait(0));
+        let mut wait_b = std::pin::pin!(q.wait(0));
         assert!(
             wait_b
                 .as_mut()
@@ -4678,7 +4678,7 @@ mod routed_tests {
         let (b_wakes, b) = task();
         let mut cx_a = Context::from_waker(&a);
         let mut cx_b = Context::from_waker(&b);
-        let mut wait_b = Box::pin(q.wait(0));
+        let mut wait_b = std::pin::pin!(q.wait(0));
         let mut wait_a = Box::pin(q.wait(0));
         assert!(wait_b.as_mut().poll(&mut cx_b).is_pending());
         assert!(wait_a.as_mut().poll(&mut cx_a).is_pending());
@@ -4702,12 +4702,12 @@ mod routed_tests {
         let (a_wakes, a) = task();
         let (b_wakes, b) = task();
         let mut cx_a = Context::from_waker(&a);
-        let mut wait_a = Box::pin(q.wait(0));
+        let mut wait_a = std::pin::pin!(q.wait(0));
         assert!(wait_a.as_mut().poll(&mut cx_a).is_pending());
         // `a` is polled again without a push, as when its timer fires, before
         // `b` starts waiting.
         assert!(wait_a.as_mut().poll(&mut cx_a).is_pending());
-        let mut wait_b = Box::pin(q.wait(0));
+        let mut wait_b = std::pin::pin!(q.wait(0));
         assert!(
             wait_b
                 .as_mut()
@@ -4727,7 +4727,7 @@ mod routed_tests {
         let (a_wakes, a) = task();
         let (b_wakes, b) = task();
         let mut wait_a = Box::pin(q.wait(0));
-        let mut wait_b = Box::pin(q.wait(0));
+        let mut wait_b = std::pin::pin!(q.wait(0));
         assert!(
             wait_a
                 .as_mut()
@@ -4752,7 +4752,7 @@ mod routed_tests {
         let (_, a) = task();
         let mut cx = Context::from_waker(&a);
         for _ in 0..1000 {
-            let mut wait = Box::pin(q.wait(0));
+            let mut wait = std::pin::pin!(q.wait(0));
             assert!(wait.as_mut().poll(&mut cx).is_pending());
         }
         let node = q.nodes[0].borrow();
@@ -4769,8 +4769,8 @@ mod routed_tests {
         let q = RoutedQueues::new(&[1, 1], 1);
         let (a_wakes, a) = task();
         let (b_wakes, b) = task();
-        let mut wait_a = Box::pin(q.wait(0));
-        let mut wait_b = Box::pin(q.wait(1));
+        let mut wait_a = std::pin::pin!(q.wait(0));
+        let mut wait_b = std::pin::pin!(q.wait(1));
         assert!(
             wait_a
                 .as_mut()
@@ -4793,7 +4793,7 @@ mod routed_tests {
             wait_b.as_mut().poll(&mut Context::from_waker(&b)),
             Poll::Ready(())
         );
-        let mut late = Box::pin(q.wait(0));
+        let mut late = std::pin::pin!(q.wait(0));
         assert!(late.as_mut().poll(&mut Context::from_waker(&a)).is_ready());
     }
 }
