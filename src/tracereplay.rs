@@ -904,14 +904,9 @@ mod tests {
     use super::*;
 
     fn entry(op: Option<u8>, size: u32) -> TraceEntry {
-        TraceEntry {
-            timestamp: 0,
-            obj_id: 7,
-            obj_size: size,
-            next_access_vtime: -1,
-            op,
-            ttl: None,
-        }
+        let mut e = TraceEntry::new(0, 7, size);
+        e.op = op;
+        e
     }
 
     #[test]
@@ -963,7 +958,8 @@ mod tests {
         statistics: bool,
     ) -> PathBuf {
         use arrow::array::{
-            ArrayRef, Int8Array, Int32Array, Int64Array, UInt8Array, UInt32Array, UInt64Array,
+            ArrayRef, Int8Array, Int32Array, Int64Array, TimestampNanosecondArray, UInt8Array,
+            UInt32Array, UInt64Array,
         };
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
@@ -984,6 +980,9 @@ mod tests {
                 DataType::Int64 => Arc::new(Int64Array::from(vec![1, 2, 3])),
                 DataType::Int32 => Arc::new(Int32Array::from(vec![10, 20, 30])),
                 DataType::Int8 => Arc::new(Int8Array::from(vec![1, 3, 9])),
+                DataType::Timestamp(_, _) => {
+                    Arc::new(TimestampNanosecondArray::from(vec![1, 2, 3]))
+                }
                 other => panic!("no test column of type {other}"),
             });
         }
@@ -1108,6 +1107,113 @@ mod tests {
         }
     }
 
+    /// cachetrace's reader refuses a `key_size` or `value_size` column that is
+    /// not UInt32 when the trace is loaded, before the run starts.
+    #[test]
+    fn load_refuses_mistyped_size_columns() {
+        use arrow::datatypes::DataType::{Timestamp, UInt8, UInt32, UInt64};
+        use arrow::datatypes::TimeUnit::Nanosecond;
+        for col in ["key_size", "value_size"] {
+            let cols = [
+                ("timestamp", Timestamp(Nanosecond, None)),
+                ("obj_id", UInt64),
+                ("obj_size", UInt32),
+                ("op", UInt8),
+                (col, UInt64),
+            ];
+            let path = parquet(&format!("mistyped-{col}"), &cols, true);
+            let got = TraceReplay::load(&crate::config::TraceReplay {
+                trace: path.clone(),
+                key_prefix: String::new(),
+                key_format: KvKeyFormat::Hex,
+            })
+            .err();
+            std::fs::remove_file(&path).unwrap();
+            let err = got.expect("load accepted the trace");
+            assert!(
+                err.starts_with("trace_replay trace ") && err.contains(col),
+                "{col}: {err}"
+            );
+        }
+    }
+
+    /// A row whose `key_size` and `value_size` do not add up to its
+    /// `obj_size` stops the reader at that row: the error is the replay's
+    /// trace error, and the rows before it were read. Consistent size columns
+    /// load as a file without them does.
+    #[test]
+    fn a_row_breaking_the_size_rule_stops_the_reader() {
+        use arrow::array::{ArrayRef, TimestampNanosecondArray, UInt32Array, UInt64Array};
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        let write = |name: &str, value_sizes: Vec<u32>| {
+            let path = std::env::temp_dir().join(format!(
+                "cachecannon-tracereplay-sizes-{name}-{}.parquet",
+                std::process::id()
+            ));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new(
+                    "timestamp",
+                    DataType::Timestamp(TimeUnit::Nanosecond, None),
+                    false,
+                ),
+                Field::new("obj_id", DataType::UInt64, false),
+                Field::new("obj_size", DataType::UInt32, false),
+                Field::new("key_size", DataType::UInt32, true),
+                Field::new("value_size", DataType::UInt32, true),
+            ]));
+            let arrays: Vec<ArrayRef> = vec![
+                Arc::new(TimestampNanosecondArray::from(vec![1, 2, 3])),
+                Arc::new(UInt64Array::from(vec![1, 2, 3])),
+                Arc::new(UInt32Array::from(vec![10, 10, 10])),
+                Arc::new(UInt32Array::from(vec![4, 4, 4])),
+                Arc::new(UInt32Array::from(value_sizes)),
+            ];
+            let mut w =
+                ArrowWriter::try_new(File::create(&path).unwrap(), schema.clone(), None).unwrap();
+            w.write(&RecordBatch::try_new(schema, arrays).unwrap())
+                .unwrap();
+            w.close().unwrap();
+            path
+        };
+        let load = |path: &PathBuf| {
+            let t = TraceReplay::load(&crate::config::TraceReplay {
+                trace: path.clone(),
+                key_prefix: String::new(),
+                key_format: KvKeyFormat::Hex,
+            })
+            .unwrap();
+            t.wait_read_ahead(&AtomicBool::new(true));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !t.reader.stopped.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (
+                t.reader.sent.load(Ordering::Acquire),
+                t.trace_error(),
+                t.max_value_len(),
+            )
+        };
+
+        let good = write("good", vec![6, 6, 6]);
+        let (sent, err, max) = load(&good);
+        std::fs::remove_file(&good).unwrap();
+        assert_eq!((sent, err), (3, None));
+        // The value sent is still `obj_size` bytes.
+        assert_eq!(max, 10);
+
+        let bad = write("bad", vec![6, 7, 6]);
+        let (sent, err, _) = load(&bad);
+        std::fs::remove_file(&bad).unwrap();
+        let err = err.expect("the reader accepted a row breaking the size rule");
+        assert!(
+            err.starts_with("trace_replay trace ") && err.contains("size rule"),
+            "{err}"
+        );
+        assert_eq!(sent, 1, "the row before the bad one is replayed");
+    }
+
     /// Rows a worker claimed and then gave up, after its connection failed,
     /// are the next rows any worker takes.
     #[test]
@@ -1118,15 +1224,9 @@ mod tests {
         ));
         let mut w = cachetrace::TraceWriter::create(&path, 16).unwrap();
         for id in 0..200u64 {
-            w.write(&TraceEntry {
-                timestamp: id as i64,
-                obj_id: id,
-                obj_size: 8,
-                next_access_vtime: -1,
-                op: Some(1),
-                ttl: None,
-            })
-            .unwrap();
+            let mut e = TraceEntry::new(id as i64, id, 8);
+            e.op = Some(1);
+            w.write(&e).unwrap();
         }
         w.finish().unwrap();
         let trace = Arc::new(

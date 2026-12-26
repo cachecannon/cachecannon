@@ -180,14 +180,9 @@ fn serve(stream: TcpStream, conn: usize, server: &Server) {
 
 /// A trace row: `op` is a libCacheSim op code, `None` for a row without one.
 fn row(ts: i64, obj_id: u64, size: u32, op: Option<u8>) -> TraceEntry {
-    TraceEntry {
-        timestamp: ts,
-        obj_id,
-        obj_size: size,
-        next_access_vtime: -1,
-        op,
-        ttl: None,
-    }
+    let mut e = TraceEntry::new(ts, obj_id, size);
+    e.op = op;
+    e
 }
 
 const GET: Option<u8> = Some(1);
@@ -468,5 +463,38 @@ fn every_row_skipped_fails_the_run() {
         std::fs::remove_file(&trace).unwrap();
         assert!(err.contains("every row of the trace was skipped"), "{err}");
         assert!(server.workload().is_empty());
+    });
+}
+
+/// Rows with `key_size` and `value_size` set (consistent with `obj_size`)
+/// replay as rows without them: a SET still sends `obj_size` bytes as the
+/// value.
+#[test]
+fn size_columns_do_not_change_the_value_length() {
+    isolated("size_columns_do_not_change_the_value_length", || {
+        let mut rows = Vec::new();
+        for id in 1..=4u64 {
+            let mut r = row(id as i64, id, 100, SET);
+            r.key_size = Some(20);
+            r.value_size = Some(80);
+            rows.push(r);
+        }
+        let mut r = row(5, 5, 100, SET);
+        r.value_size = Some(90);
+        rows.push(r);
+        let server = Server::new(Duration::ZERO);
+        let addr = server.spawn();
+        let trace = write_trace("sizes", &rows);
+        run(addr, &trace, 1, "");
+        std::fs::remove_file(&trace).unwrap();
+        let got: Vec<_> = server
+            .workload()
+            .into_iter()
+            .map(|c| (c.name, c.key, c.len))
+            .collect();
+        let want: Vec<_> = (1..=5)
+            .map(|id| cmd("BLOB.TCP_SET", id, Some(100)))
+            .collect();
+        assert_eq!(got, want);
     });
 }
