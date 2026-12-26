@@ -980,7 +980,9 @@ mod tests {
                 DataType::Int64 => Arc::new(Int64Array::from(vec![1, 2, 3])),
                 DataType::Int32 => Arc::new(Int32Array::from(vec![10, 20, 30])),
                 DataType::Int8 => Arc::new(Int8Array::from(vec![1, 3, 9])),
-                DataType::Timestamp(_, _) => Arc::new(TimestampNanosecondArray::from(vec![1, 2, 3])),
+                DataType::Timestamp(_, _) => {
+                    Arc::new(TimestampNanosecondArray::from(vec![1, 2, 3]))
+                }
                 other => panic!("no test column of type {other}"),
             });
         }
@@ -1168,8 +1170,8 @@ mod tests {
                 Arc::new(UInt32Array::from(vec![4, 4, 4])),
                 Arc::new(UInt32Array::from(value_sizes)),
             ];
-            let mut w = ArrowWriter::try_new(File::create(&path).unwrap(), schema.clone(), None)
-                .unwrap();
+            let mut w =
+                ArrowWriter::try_new(File::create(&path).unwrap(), schema.clone(), None).unwrap();
             w.write(&RecordBatch::try_new(schema, arrays).unwrap())
                 .unwrap();
             w.close().unwrap();
@@ -1224,8 +1226,7 @@ mod tests {
         for id in 0..200u64 {
             let mut e = TraceEntry::new(id as i64, id, 8);
             e.op = Some(1);
-            w.write(&e)
-            .unwrap();
+            w.write(&e).unwrap();
         }
         w.finish().unwrap();
         let trace = Arc::new(

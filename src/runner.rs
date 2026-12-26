@@ -2057,7 +2057,7 @@ mod tests {
         ));
         let mut w = kvtrace::RequestWriter::create(&path, 16, 1).unwrap();
         w.write(&kvtrace::Request::new(0, 1, 16, 1, vec![1]))
-        .unwrap();
+            .unwrap();
         w.finish().unwrap();
         let kv_cfg = crate::config::KvReplay {
             trace: path.clone(),
