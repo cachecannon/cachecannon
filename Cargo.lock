@@ -606,7 +606,7 @@ dependencies = [
 [[package]]
 name = "cachetrace"
 version = "0.1.0"
-source = "git+https://github.com/pelikan-io/cachesim?rev=77711a20f912af570a67a6d503c2a495be71f32c#77711a20f912af570a67a6d503c2a495be71f32c"
+source = "git+https://github.com/pelikan-io/cachesim?rev=1e3496e6201aca159b615d0a8aa2060d26fd09db#1e3496e6201aca159b615d0a8aa2060d26fd09db"
 dependencies = [
  "arrow",
  "parquet",
@@ -1437,7 +1437,7 @@ checksum = "02477b4e4b5454c404fa7ef505c85cacb89fee3987793f9a3a2bd9ab556c4e3b"
 [[package]]
 name = "kvtrace"
 version = "0.1.0"
-source = "git+https://github.com/pelikan-io/cachesim?rev=77711a20f912af570a67a6d503c2a495be71f32c#77711a20f912af570a67a6d503c2a495be71f32c"
+source = "git+https://github.com/pelikan-io/cachesim?rev=1e3496e6201aca159b615d0a8aa2060d26fd09db#1e3496e6201aca159b615d0a8aa2060d26fd09db"
 dependencies = [
  "arrow",
  "parquet",

@@ -587,14 +587,51 @@ fn serve(stream: TcpStream, conn: usize, shared: Arc<Shared>) {
 /// A trace request: `chunks` full chunks of [`CHUNK_TOKENS`], arriving at
 /// `timestamp_ms`, with `input_tokens` prompt tokens.
 pub fn request(req_id: u64, timestamp_ms: i64, chunks: &[u64], input_tokens: u32) -> Request {
-    Request {
-        timestamp: timestamp_ms * 1_000_000,
+    Request::new(
+        timestamp_ms * 1_000_000,
         req_id,
         input_tokens,
-        output_tokens: 1,
-        chunks: chunks.to_vec(),
-        session_id: None,
-    }
+        1,
+        chunks.to_vec(),
+    )
+}
+
+/// Filter `requests` through local tiers of `tiers`' capacities, one engine
+/// instance, as `cachesim kv tiers` does (it runs kvtrace's
+/// `filter_to_parquet`), at the 4 bytes of KV per token [`replay`] defaults
+/// to, and return the version 2 file.
+pub fn write_filtered_trace(requests: &[Request], tiers: kvtrace::TierConfig) -> PathBuf {
+    write_filtered_trace_with(requests, tiers, 4)
+}
+
+/// [`write_filtered_trace`] with the filter's geometry at
+/// `kv_bytes_per_token`.
+pub fn write_filtered_trace_with(
+    requests: &[Request],
+    tiers: kvtrace::TierConfig,
+    kv_bytes_per_token: u64,
+) -> PathBuf {
+    let input = write_trace(requests);
+    let output = temp_path("filtered.parquet");
+    let geometry = kvtrace::Geometry::new(kvtrace::ModelSizes::explicit(kv_bytes_per_token, 0));
+    kvtrace::filter_to_parquet(
+        &input,
+        &output,
+        &kvtrace::FilterOptions::new(tiers),
+        &geometry,
+        1024,
+    )
+    .unwrap();
+    std::fs::remove_file(&input).unwrap();
+    output
+}
+
+/// The requests of the request trace at `path`, as kvtrace reads them.
+pub fn read_trace(path: &PathBuf) -> Vec<Request> {
+    kvtrace::RequestReader::open(path)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
 }
 
 /// A file under the temp directory unique to this process.
@@ -692,6 +729,13 @@ pub struct Row {
     pub store_queue_ns: Option<u64>,
     pub ready_ns: u64,
     pub store_dropped: bool,
+    /// Version 2: prompt chunks the local tiers served. 0 for version 1.
+    pub local_chunks: u64,
+    /// Version 2: chunks at the start of `chunks` the GPU holds. 0 for
+    /// version 1.
+    pub gpu_skip_chunks: u64,
+    /// EXISTS the request sent, in both rounds.
+    pub exists: u64,
 }
 
 fn read_rows(path: &PathBuf) -> Vec<Row> {
@@ -704,7 +748,7 @@ fn read_rows(path: &PathBuf) -> Vec<Row> {
     lines
         .map(|line| {
             let f: Vec<&str> = line.split(',').collect();
-            assert_eq!(f.len(), 19, "{line}");
+            assert_eq!(f.len(), 22, "{line}");
             let n = |i: usize| f[i].parse::<u64>().unwrap();
             Row {
                 req_id: n(0),
@@ -728,6 +772,9 @@ fn read_rows(path: &PathBuf) -> Vec<Row> {
                     "1" => true,
                     other => panic!("store_dropped {other}: {line}"),
                 },
+                local_chunks: n(19),
+                gpu_skip_chunks: n(20),
+                exists: n(21),
             }
         })
         .collect()
@@ -904,6 +951,29 @@ pub fn load_config(toml: &str) -> Config {
 /// Returns `None` in the child, after `body` has run, and the child's standard
 /// output in the parent.
 pub fn isolated(name: &str, body: impl FnOnce()) -> Option<String> {
+    isolated_arm(name, None, |_| body())
+}
+
+/// [`isolated`] once per arm, each in its own child process with the arm's
+/// name passed to `body`, for a test that compares replays (each needs its
+/// own process). Returns `None` in a child, after `body` has run, and each
+/// child's standard output, in `arms` order, in the parent.
+pub fn isolated_arms(name: &str, arms: &[&str], body: impl Fn(&str)) -> Option<Vec<String>> {
+    if let Ok(arm) = std::env::var(ARM_VAR) {
+        isolated_arm(name, Some(&arm), &body);
+        return None;
+    }
+    Some(
+        arms.iter()
+            .map(|arm| isolated_arm(name, Some(arm), &body).expect("in the parent"))
+            .collect(),
+    )
+}
+
+/// Environment variable naming the arm of [`isolated_arms`] a child runs.
+const ARM_VAR: &str = "CACHECANNON_KV_ARM";
+
+fn isolated_arm(name: &str, arm: Option<&str>, body: impl FnOnce(&str)) -> Option<String> {
     const VAR: &str = "CACHECANNON_KV_TEST";
     // libtest runs each test on a thread named after it. A `name` that is
     // another test's exact name would otherwise run that test's body in the
@@ -915,16 +985,19 @@ pub fn isolated(name: &str, body: impl FnOnce()) -> Option<String> {
         "isolated() was given a name that is not the running test's"
     );
     if std::env::var(VAR).as_deref() == Ok(name) {
-        body();
+        body(arm.unwrap_or_default());
         return None;
     }
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let out = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
         .args([name, "--exact", "--nocapture", "--test-threads=1"])
-        .env(VAR, name)
-        .output()
-        .unwrap();
+        .env(VAR, name);
+    if let Some(arm) = arm {
+        child.env(ARM_VAR, arm);
+    }
+    let out = child.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(

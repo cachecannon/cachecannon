@@ -2539,3 +2539,361 @@ fn kv_replay_idle_ttl_expire_error_reply_fails_the_request() {
         },
     );
 }
+
+// ── Version 2 traces (`cachesim kv tiers`) ─────────────────────────────────
+
+/// Local tiers of the given capacities: GPU in tokens, CPU in chunks of
+/// [`CHUNK_TOKENS`] at 4 bytes of KV per token, no disk.
+fn tiers(gpu_tokens: u64, cpu_chunks: u64) -> kvtrace::TierConfig {
+    kvtrace::TierConfig {
+        gpu_capacity_tokens: gpu_tokens,
+        cpu_bytes: cpu_chunks * 4 * u64::from(CHUNK_TOKENS),
+        disk_bytes: 0,
+    }
+}
+
+/// Print one `COUNTS` line per row, in `req_id` order, with the count
+/// columns of `requests_out` the version 1 and version 2 replays of a trace
+/// are compared on, and one `SERVER` line with the EXISTS, GETs and SETs
+/// the server was sent.
+fn print_counts(server: &Server, rows: &[common::kv::Row]) {
+    let mut rows = rows.to_vec();
+    rows.sort_by_key(|r| r.req_id);
+    for r in &rows {
+        println!(
+            "COUNTS req {} local {} chunks {} lookup_hit {} hit {} cached {} new {} gets {} \
+             get_nil {} sets {} exists {}",
+            r.req_id,
+            r.local_chunks,
+            r.chunks,
+            r.lookup_hit_chunks,
+            r.hit_chunks,
+            r.cached_tokens,
+            r.new_tokens,
+            r.gets,
+            r.get_nil,
+            r.sets,
+            r.exists,
+        );
+    }
+    println!(
+        "SERVER exists {} gets {} sets {}",
+        server.ops("EXISTS").len(),
+        server.ops("GET").len(),
+        server.sets().len()
+    );
+}
+
+/// The `COUNTS` and `SERVER` lines of a child's output.
+fn counts(stdout: &str) -> Vec<&str> {
+    stdout
+        .lines()
+        .filter(|l| l.starts_with("COUNTS ") || l.starts_with("SERVER "))
+        .collect()
+}
+
+/// Requests with shared prefixes, repeats, a request shorter than one chunk
+/// and one that diverges after a cached prefix.
+fn tiers_trace() -> Vec<kvtrace::Request> {
+    let ct = CHUNK_TOKENS;
+    vec![
+        request(1, 0, &[1, 2, 3, 4], 4 * ct),
+        request(2, 1, &[1, 2, 5], 3 * ct + 5),
+        request(3, 2, &[1, 2, 3, 4], 4 * ct),
+        request(4, 3, &[], 7),
+        request(5, 4, &[6], ct + 1),
+        request(6, 5, &[1, 2, 5, 7], 4 * ct + 2),
+    ]
+}
+
+/// The design document's control (cachesim `docs/design/local-tiers.md`,
+/// "Validation"): a version 2 trace filtered with every tier at zero
+/// capacity replays with the same per-request counts, and the same EXISTS,
+/// GETs and SETs at the server, as the version 1 trace it was made from.
+#[test]
+fn kv_replay_version_2_with_every_tier_off_matches_version_1() {
+    let Some(out) = common::kv::isolated_arms(
+        "kv_replay_version_2_with_every_tier_off_matches_version_1",
+        &["v1", "v2"],
+        |arm| {
+            let trace = if arm == "v1" {
+                write_trace(&tiers_trace())
+            } else {
+                let path = common::kv::write_filtered_trace(&tiers_trace(), tiers(0, 0));
+                for r in common::kv::read_trace(&path) {
+                    assert_eq!((r.local_chunks, r.gpu_skip_chunks), (0, 0), "{r:?}");
+                }
+                path
+            };
+            let server = Server::default();
+            let (result, rows) = replay_file(&server, trace, "", 1, "resp");
+            result.unwrap();
+            assert_eq!(rows.len(), 6, "{rows:?}");
+            print_counts(&server, &rows);
+        },
+    ) else {
+        return;
+    };
+    let (v1, v2) = (counts(&out[0]), counts(&out[1]));
+    assert_eq!(v1.len(), 7, "{}", out[0]);
+    assert_eq!(v1, v2);
+}
+
+/// A version 2 trace filtered through a CPU tier that holds every chunk:
+/// the requests whose prefix the CPU holds send fewer EXISTS and GETs than
+/// the version 1 trace, the same SETs (the tiers are write-through and the
+/// remote is unbounded), and report the same cached tokens, the local
+/// chunks counted as cached. Request 4's every full chunk is local.
+#[test]
+fn kv_replay_version_2_cpu_tier_sends_fewer_exists_and_gets_and_the_same_sets() {
+    let ct = CHUNK_TOKENS;
+    let trace = [
+        request(1, 0, &[1, 2, 3, 4], 4 * ct),
+        request(2, 1, &[1, 2, 3, 4, 5, 6], 6 * ct + 1),
+        request(3, 2, &[7, 8], 2 * ct),
+        request(4, 3, &[1, 2, 5], 3 * ct + 1),
+    ];
+    let Some(out) = common::kv::isolated_arms(
+        "kv_replay_version_2_cpu_tier_sends_fewer_exists_and_gets_and_the_same_sets",
+        &["v1", "v2"],
+        |arm| {
+            let trace = if arm == "v1" {
+                write_trace(&trace)
+            } else {
+                let path = common::kv::write_filtered_trace(&trace, tiers(0, 64));
+                let local: Vec<_> = common::kv::read_trace(&path)
+                    .iter()
+                    .map(|r| (r.local_chunks, r.chunks.len(), r.gpu_skip_chunks))
+                    .collect();
+                assert_eq!(local, [(0, 4, 0), (4, 2, 0), (0, 2, 0), (3, 0, 0)]);
+                path
+            };
+            let server = Server::default();
+            let (result, rows) = replay_file(&server, trace, "", 1, "resp");
+            result.unwrap();
+            assert_eq!(rows.len(), 4, "{rows:?}");
+            print_counts(&server, &rows);
+        },
+    ) else {
+        return;
+    };
+    let (v1, v2) = (counts(&out[0]), counts(&out[1]));
+    assert_eq!(v1.last(), Some(&"SERVER exists 15 gets 7 sets 8"), "{v1:?}");
+    assert_eq!(v2.last(), Some(&"SERVER exists 8 gets 0 sets 8"), "{v2:?}");
+    // Per request: the same cached and new tokens and SETs.
+    let field = |line: &str, name: &str| -> u64 {
+        let words: Vec<&str> = line.split(' ').collect();
+        let at = words.iter().position(|w| *w == name).unwrap();
+        words[at + 1].parse().unwrap()
+    };
+    for (a, b) in v1.iter().zip(&v2).filter(|(a, _)| a.starts_with("COUNTS")) {
+        for name in ["req", "cached", "new", "sets"] {
+            assert_eq!(field(a, name), field(b, name), "{name}: {a} / {b}");
+        }
+    }
+    assert_eq!(field(v2[1], "exists"), 2, "{v2:?}");
+    assert_eq!(field(v2[3], "local"), 3, "{v2:?}");
+}
+
+/// A version 2 request whose `chunks` is empty because the local tiers
+/// served every full chunk is counted as a request at its timestamp, with
+/// its local chunks cached, and not as having no full chunk; a request
+/// shorter than one chunk still is.
+#[test]
+fn kv_replay_version_2_request_served_locally_counts_its_cached_tokens() {
+    common::kv::isolated(
+        "kv_replay_version_2_request_served_locally_counts_its_cached_tokens",
+        || {
+            let ct = CHUNK_TOKENS;
+            let trace = common::kv::write_filtered_trace(
+                &[
+                    request(1, 0, &[1, 2], 2 * ct + 3),
+                    request(2, 1, &[1, 2], 2 * ct + 3),
+                    request(3, 2, &[], 5),
+                ],
+                tiers(0, 64),
+            );
+            let server = Server::default();
+            let (result, rows) = replay_file(&server, trace, "", 1, "resp");
+            result.unwrap();
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            let r = rows.iter().find(|r| r.req_id == 2).unwrap();
+            assert_eq!((r.local_chunks, r.chunks), (2, 0), "{r:?}");
+            assert_eq!(
+                (r.cached_tokens, r.new_tokens),
+                (u64::from(2 * ct), 3),
+                "{r:?}"
+            );
+            assert_eq!((r.exists, r.gets, r.sets), (0, 0, 0), "{r:?}");
+
+            assert_eq!(metrics::KV_REQUESTS.value(), 3);
+            assert_eq!(metrics::KV_NO_FULL_CHUNK.value(), 1);
+            assert_eq!(metrics::KV_LOOKUPS.value(), 1);
+            assert_eq!(metrics::KV_CACHED_TOKENS.value(), u64::from(2 * ct));
+            assert_eq!(metrics::KV_EXISTS_COUNT.value(), 2);
+            assert_eq!(server.ops("EXISTS").len(), 2);
+        },
+    );
+}
+
+/// LMCache's second EXISTS round (cachesim `docs/design/local-tiers.md`,
+/// "What it computes"): request 2 has a local hit (`L = 1`, chunk 2 in a
+/// one-chunk CPU tier) and a remote hit past the GPU's skip (`r = 1 > g =
+/// 0`), so with `client = "lmcache"` it sends one more EXISTS, for chunk 1,
+/// before its GET. With `client = "vllm"` the round is not modelled.
+#[test]
+fn kv_replay_version_2_second_exists_round_is_lmcache_only() {
+    common::kv::isolated_arms(
+        "kv_replay_version_2_second_exists_round_is_lmcache_only",
+        &["lmcache", "vllm"],
+        |client| {
+            let ct = CHUNK_TOKENS;
+            let trace = common::kv::write_filtered_trace(
+                &[
+                    request(1, 0, &[1, 2], 2 * ct),
+                    request(2, 300, &[2, 1, 3], 3 * ct + 1),
+                ],
+                tiers(0, 1),
+            );
+            let read = common::kv::read_trace(&trace);
+            assert_eq!(
+                (
+                    read[1].local_chunks,
+                    read[1].gpu_skip_chunks,
+                    &read[1].chunks
+                ),
+                (1, 0, &vec![1, 3]),
+                "{read:?}"
+            );
+            // Request 2's lookup waits for request 1's two SETs, which
+            // `client = "vllm"` sends on another connection.
+            let server = Server::with_hooks(Hooks {
+                wait_before_exists: vec![WaitBeforeExists::on_repeat(key(1, 0), 2)],
+                ..Default::default()
+            });
+            let (kv_toml, connections) = if client == "vllm" {
+                (
+                    "speedup = 1\nclient = \"vllm\"\nload_connections = 1\nstore_connections = 1",
+                    3,
+                )
+            } else {
+                ("", 1)
+            };
+            let (result, rows) = replay_file(&server, trace, kv_toml, connections, "resp");
+            result.unwrap();
+            let r = rows.iter().find(|r| r.req_id == 2).unwrap();
+            assert_eq!((r.lookup_hit_chunks, r.hit_chunks), (1, 1), "{r:?}");
+            assert_eq!((r.gets, r.sets), (1, 1), "{r:?}");
+            assert_eq!(r.cached_tokens, u64::from(2 * ct), "{r:?}");
+            let second_round = usize::from(client == "lmcache");
+            assert_eq!(r.exists, 2 + second_round as u64, "{r:?}");
+            let exists = server.ops("EXISTS");
+            assert_eq!(exists.len(), 2 + 2 + second_round, "{exists:?}");
+            assert_eq!(
+                metrics::KV_EXISTS_COUNT.value(),
+                (2 + 2 + second_round) as u64
+            );
+            if client == "lmcache" {
+                // Request 2's lookup of chunks 1 and 3, then the second round
+                // over the chunk it loads, before the GET.
+                assert_eq!(exists[2..], [key(1, 0), key(3, 0), key(1, 0)]);
+                let log = server.log();
+                let last_exists = log.iter().rposition(|o| o.cmd == "EXISTS").unwrap();
+                let get = log.iter().position(|o| o.cmd == "GET").unwrap();
+                assert!(last_exists < get, "{log:?}");
+            }
+        },
+    );
+}
+
+/// A version 2 request whose first `gpu_skip_chunks` chunks the GPU holds
+/// sends no GET for them and counts them as cached; with `idle_ttl` it sends
+/// EXPIRE only for the objects it sent a GET for. Request 3's chunks 1 and 2
+/// are in a four-chunk GPU tier after request 2 evicted chunks 3 and 4.
+#[test]
+fn kv_replay_version_2_gpu_skip_sends_no_get_and_no_expire() {
+    common::kv::isolated(
+        "kv_replay_version_2_gpu_skip_sends_no_get_and_no_expire",
+        || {
+            let ct = CHUNK_TOKENS;
+            let trace = common::kv::write_filtered_trace(
+                &[
+                    request(1, 0, &[1, 2, 3, 4], 4 * ct + 1),
+                    request(2, 1, &[5, 6], 2 * ct + 1),
+                    request(3, 2, &[1, 2, 3, 4], 4 * ct + 1),
+                ],
+                tiers(4 * u64::from(ct), 0),
+            );
+            let skips: Vec<_> = common::kv::read_trace(&trace)
+                .iter()
+                .map(|r| (r.local_chunks, r.gpu_skip_chunks))
+                .collect();
+            assert_eq!(skips, [(0, 0), (0, 0), (0, 2)]);
+            let server = Server::default();
+            let (result, rows) = replay_file(
+                &server,
+                trace,
+                "speedup = 2\nidle_ttl = \"600s\"",
+                1,
+                "resp",
+            );
+            result.unwrap();
+            let r = rows.iter().find(|r| r.req_id == 3).unwrap();
+            assert_eq!(
+                (r.gpu_skip_chunks, r.lookup_hit_chunks, r.hit_chunks),
+                (2, 4, 4),
+                "{r:?}"
+            );
+            assert_eq!((r.exists, r.gets, r.sets), (4, 2, 0), "{r:?}");
+            assert_eq!(r.cached_tokens, u64::from(4 * ct), "{r:?}");
+            assert_eq!(server.ops("GET"), vec![key(3, 0), key(4, 0)]);
+            assert_eq!(server.ops("EXPIRE"), vec![key(3, 0), key(4, 0)]);
+        },
+    );
+}
+
+/// A version 2 trace whose filter sized its tiers with another geometry
+/// than the config's is refused before the run starts, naming both.
+#[test]
+fn kv_replay_version_2_refuses_a_different_recorded_geometry() {
+    common::kv::isolated(
+        "kv_replay_version_2_refuses_a_different_recorded_geometry",
+        || {
+            let ct = CHUNK_TOKENS;
+            let trace = common::kv::write_filtered_trace_with(
+                &[request(1, 0, &[1, 2], 2 * ct)],
+                tiers(0, 0),
+                8,
+            );
+            let config = load_config(&format!(
+                r#"
+                [target]
+                endpoints = ["127.0.0.1:1"]
+
+                [workload.kv_replay]
+                trace = "{}"
+                kv_bytes_per_token = 4
+
+                [admin]
+                format = "quiet"
+                "#,
+                trace.display(),
+            ));
+            let err = run_benchmark_full(
+                config,
+                None,
+                create_formatter(OutputFormat::Quiet, ColorMode::Never),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap_err()
+            .to_string();
+            std::fs::remove_file(&trace).unwrap();
+            assert!(
+                err.contains("kvtrace.tiers.geometry (kv_bytes_per_token 8,")
+                    && err.contains("the config's (kv_bytes_per_token 4,"),
+                "{err}"
+            );
+            assert!(!err.contains("  "), "{err}");
+        },
+    );
+}

@@ -287,9 +287,55 @@ KV bytes per token. Following LMCache v0.5.5
 - An MLA model's object is the full latent (LMCache stores it from rank 0
   only, `save_only_first_rank`, `lmcache/v1/cache_engine.py:116-119`).
 - Hybrid models (linear-attention layers with a recurrent state) are rejected.
-  kvtrace's geometry for them is an approximation: object sizes, the chunk
-  length vLLM and LMCache allow, and the number of state snapshots differ from
-  what LMCache stores.
+  kvtrace sizes their objects and places their state snapshots as vLLM and
+  LMCache do, but the replay's lookup and load take one KV object per chunk
+  and have no handling for state objects.
+
+### Version 2 traces: requests after the local tiers
+
+`cachesim kv tiers` filters a request trace through the serving engine's own
+caches: it routes requests to engine instances, runs vLLM's GPU prefix cache
+and LMCache's CPU (and optionally disk) tier per instance, and writes the
+requests as they reach the remote store as kvtrace format version 2
+(`kvtrace.version = "2"`). cachesim's `docs/design/local-tiers.md` specifies
+the filter and, under "What each consumer must do", what the replay does
+with its output. The replay reads version 1 and version 2 files; a version 1
+file replays as before. In a version 2 file:
+
+- `chunks` holds the chunks after the first `local_chunks` chunks of the
+  prompt, which the local tiers served. The replay sends its lookup, loads
+  and stores for `chunks` only: the remote is not asked about local chunks.
+  `input_tokens` still counts the whole prompt.
+- `gpu_skip_chunks` counts chunks at the start of `chunks` that the GPU
+  prefix cache holds. They are looked up (LMCache asks the remote about them),
+  but the replay sends no `GET` for them, because the engine does not load
+  them.
+- The local chunks and the GPU's skip count as cached (see "Token
+  accounting").
+- A request whose `chunks` is empty and whose `local_chunks` is not 0 was
+  served entirely by the local tiers. It sends nothing, counts as a request
+  at its timestamp with its local chunks cached, and does not count in
+  `no_full_chunk`.
+- With `client = "lmcache"`, a request with a local hit (`local_chunks > 0`)
+  that loads anything from the remote sends a second pipeline of `EXISTS`,
+  one per object it is about to `GET`, before the `GET`s. When a lookup's hits
+  span more than one LMCache backend, its retrieve checks the remote again
+  for the chunks it loads (`get_block_mapping`,
+  `lmcache/v1/cache_engine.py:1743-1751`). These count in `exists` and in
+  the request's `load_ns`. With `client = "vllm"` the round is not sent: it is
+  LMCache's.
+- The filter converted its byte capacities to chunks with the geometry it
+  records under `kvtrace.tiers.geometry.*`. A file whose recorded geometry
+  gives other object sizes or another rank count than the config's
+  (`kv_bytes_per_token`, `mla`, `tp`, or `model_config`) is refused when the
+  run starts, with an error naming both.
+
+The filter's tiers are write-through, and a version 2 file records no write
+policy. A write policy that changed how a file must be read would require a
+new kvtrace format version, which this replay refuses.
+
+`requests_out` has `local_chunks`, `gpu_skip_chunks` and `exists` columns
+for every file (0 for the first two in version 1).
 
 ### One trace request
 
@@ -337,6 +383,9 @@ expires on the server when no request has loaded or stored it for that long:
   request's stores. A request with no hit sends no `EXPIRE`. An `EXPIRE` that
   answers 0, because the object expired or was evicted since its `GET`, is not
   an error.
+- with a version 2 trace, the chunks the GPU holds (`gpu_skip_chunks`) are
+  sent no `GET` and therefore no `EXPIRE`, although the lookup found them; the
+  chunks the local tiers served (`local_chunks`) are sent nothing.
 
 Objects present after the first missing one are not loaded, so they get no
 `EXPIRE`. With `write_rule = "set-from-miss"` the request's `SET` restarts
@@ -365,8 +414,14 @@ row, and its stores are not sent. `EXPIRE` commands count in `requests_sent`,
 ### Token accounting
 
 For a request with `input_tokens` prompt tokens whose first `h` chunks of
-`chunk_tokens` were loaded:
+`chunk_tokens` were cached:
 
+- With a version 1 trace, `h` is the chunks loaded. With a version 2 trace,
+  `h = local_chunks + max(loaded, gpu_skip_chunks)`: the chunks the local
+  tiers served, then the chunks of `chunks` loaded from the remote or held by
+  the GPU, whichever prefix is longer, as vLLM computes from the longer of its
+  own hit and LMCache's. `hit_chunks` in `requests_out` is
+  `max(loaded, gpu_skip_chunks)`.
 - `cached_tokens = h × chunk_tokens`, except when that is at least
   `input_tokens`: then `cached_tokens = input_tokens - 1`. vLLM must compute
   at least the last prompt token to produce output, so LMCache reports one
@@ -381,7 +436,9 @@ For a request with `input_tokens` prompt tokens whose first `h` chunks of
   full chunks and `input_tokens = 0`; its operations are still sent.
 
 A request shorter than one chunk has no objects, sends nothing, and counts all
-its tokens as new (`no_full_chunk`).
+its tokens as new (`no_full_chunk`). A version 2 request whose every full
+chunk was local sends nothing either, but has its local chunks cached and is
+not counted in `no_full_chunk`.
 
 ### Timing
 
@@ -511,14 +568,25 @@ sends its own EXISTS.
 
 ### What is not modelled
 
-- LMCache's local CPU tier. `local_cpu` defaults to true with
-  `max_local_cpu_size` 5 GB (`lmcache/v1/config.py:91-96`), and a lookup that
-  finds a chunk there never reaches the remote store. The replay sends every
-  lookup and load to the server, so for prefixes hot enough to stay in that
-  tier it overstates the remote operations.
-- The engine's own GPU prefix cache. Every request does the lookup, so a
-  prefix that vLLM would find in its own cache is looked up and loaded from the
-  server here.
+- LMCache's local CPU tier and the engine's own GPU prefix cache, in a
+  version 1 trace. `local_cpu` defaults to true with `max_local_cpu_size`
+  5 GB (`lmcache/v1/config.py:91-96`), and a lookup that finds a chunk there
+  never reaches the remote store; a prefix vLLM finds in its GPU cache is not
+  loaded. The replay of a version 1 trace sends every lookup and load to the
+  server, so for prefixes hot enough to stay in those caches it overstates
+  the remote operations. Filter the trace with `cachesim kv tiers` and replay
+  the version 2 output to model them ("Version 2 traces").
+- With a version 2 trace and `client = "lmcache"`, the second `EXISTS`
+  round covers every chunk the request loads. When the GPU's hit reaches at
+  least as far as the local tiers' and the CPU tier holds the first chunk the
+  round would ask about, LMCache serves it from the CPU and asks the remote
+  about fewer keys; cachesim's filter does not record that case, so the round can
+  overstate `EXISTS` there.
+- With a version 2 trace and `client = "vllm"`, LMCache's second `EXISTS`
+  round is not sent (it is LMCache's, not vLLM's offloading connector's).
+- The local tiers' own timing: a version 2 request is replayed at its trace
+  timestamp, and the time the engine spends reading local chunks is not in
+  any replay time.
 - Retries, timeouts and failure handling of the engine. A trace request whose
   connection fails is abandoned and counted in `requests_failed`, except when
   the connection closed before the server answered any of the request's

@@ -339,8 +339,9 @@ Differences from the default path:
 ### KV-Cache Replay Settings
 
 `[workload.kv_replay]` replaces the synthetic keyspace with a kvtrace request
-trace. `docs/guide.md` "KV-Cache Prefix Replay" describes what a trace request
-does and how tokens are counted.
+trace, format version 1 or version 2 (the output of `cachesim kv tiers`).
+`docs/guide.md` "KV-Cache Prefix Replay" describes what a trace request does,
+how tokens are counted, and what a version 2 trace changes.
 
 ```toml
 [workload.kv_replay]
@@ -510,7 +511,9 @@ or at 0; `rate_limit`; `[workload.saturation_search]`; `prefill`;
 `backfill_on_miss`; `read_values`; and `[workload.append]`. Rejected
 when the run starts: an empty trace, a trace file kvtrace cannot open, a
 model with recurrent state (a hybrid linear-attention model), under
-`protocol = "dma"` a `[dma] buffer_capacity` below the largest object, and a
+`protocol = "dma"` a `[dma] buffer_capacity` below the largest object, a
+version 2 trace whose geometry recorded under `kvtrace.tiers.geometry.*`
+gives other object sizes or ranks than the config's, and a
 trace whose largest request's lookup needs more send-pool slots than ringline's
 per-worker maximum of 65,535. A read error
 (a corrupt batch, a row out of timestamp order) found while the reader fills
@@ -542,7 +545,7 @@ The JSON `result` line gains a `kv_replay` object:
 | `cached_tokens` | Prompt tokens served from the cache |
 | `new_tokens` | `input_tokens - cached_tokens` |
 | `cached_fraction` | `cached_tokens / input_tokens` |
-| `full_hits` | Requests whose loaded prefix covered the whole prompt |
+| `full_hits` | Requests whose cached prefix covered the whole prompt |
 | `misses_at_chunk_0` | Requests whose lookup found the first chunk missing |
 | `no_full_chunk` | Requests shorter than one chunk; they issue no operations |
 | `get_nil` | GETs that returned nil after their EXISTS returned 1 |
@@ -589,16 +592,19 @@ order:
 | `timestamp_ns` | Trace timestamp |
 | `lag_ns` | Open loop: start minus scheduled time. Empty in closed loop |
 | `input_tokens` | From the trace |
-| `chunks` | Full chunks in the trace request |
+| `chunks` | Full chunks in the trace request's `chunks`: with a version 2 trace, the ones after `local_chunks` |
 | `lookup_hit_chunks` | Chunks of the lookup's prefix hit |
-| `hit_chunks` | Chunks loaded: the lookup's prefix, cut at the first GET that returned nil or an error |
+| `hit_chunks` | Chunks loaded: the lookup's prefix, cut at the first GET that returned nil or an error. With a version 2 trace, at least `gpu_skip_chunks` |
 | `cached_tokens`, `new_tokens` | As in the result |
 | `gets`, `get_nil`, `sets` | Operations the request sent |
 | `lookup_ns`, `load_ns`, `store_ns` | As in the result; 0 when there was no such step |
 | `recorded` | 1 if the request finished during recording, 0 during warmup, read from the phase when it finished. A request finishing at the warmup-to-recording transition can be on either side of the JSON totals |
 | `store_queue_ns` | With queued stores (`store_connections`, or `client = "vllm"`): the store queued to its first SET sent. Empty without queued stores, and for a request with no SETs or whose store was dropped |
-| `ready_ns` | As `ready` in the result; 0 for a request with no full chunk |
+| `ready_ns` | As `ready` in the result; 0 for a request with no full chunk, and for one served entirely by the local tiers |
 | `store_dropped` | 1 if the request's store was dropped at a full `store_queue`; its `sets` and `store_ns` are then 0 |
+| `local_chunks` | Version 2: prompt chunks the local tiers served, which precede `chunks` and count as cached. 0 for version 1 |
+| `gpu_skip_chunks` | Version 2: chunks at the start of `chunks` the GPU holds, which are looked up and sent no GET. 0 for version 1 |
+| `exists` | `EXISTS` the request sent: its lookup and, with `client = "lmcache"` and a version 2 trace, the second round (`docs/guide.md`, "Version 2 traces") |
 
 ### Object Trace Replay Settings
 
@@ -672,7 +678,10 @@ The trace must have `obj_id` (UInt64) and `obj_size` (UInt32) columns, an
 size the send buffers. It must also have a `timestamp` column of
 nanosecond Timestamp type, and a `next_access_vtime` column, if any, of
 Int64 and a `ttl` column, if any, of Int32 or Null, although the replay
-reads none of them. A file missing a required column, with another type for
+reads none of them. `key_size` and `value_size` columns, if any, must be
+UInt32 (nullable); the replay does not use them, and a SET still sends
+`obj_size` bytes as the value, but a row where both are set and do not sum to
+`obj_size`, or where either alone exceeds it, is a read error. A file missing a required column, with another type for
 any of them (pyarrow's default Int64, for example), or with no rows is
 refused when the run starts; a trace whose every row is skipped fails the
 run. A null in `timestamp`, `obj_id`, `obj_size` or `next_access_vtime` is

@@ -122,7 +122,7 @@ pub(crate) use dma::drive_dma;
 /// completed; see `docs/reference.md` "KV-cache replay" for the columns.
 pub const REQUESTS_OUT_HEADER: &str = "req_id,timestamp_ns,lag_ns,input_tokens,chunks,\
 lookup_hit_chunks,hit_chunks,cached_tokens,new_tokens,gets,get_nil,sets,lookup_ns,load_ns,\
-store_ns,recorded,store_queue_ns,ready_ns,store_dropped";
+store_ns,recorded,store_queue_ns,ready_ns,store_dropped,local_chunks,gpu_skip_chunks,exists";
 
 /// Trace requests the reader thread may hold ready ahead of the replay.
 /// The replay holds at most this many requests in the channel, plus one in
@@ -164,6 +164,9 @@ pub struct KvReplay {
     /// `idle_ttl / speedup` in seconds: every SET carries `EX` with it and a
     /// hit sends `EXPIRE` with it. `None` without `idle_ttl`.
     ttl_secs: Option<u64>,
+    /// Send LMCache's second EXISTS round (`second_exists`): `client =
+    /// "lmcache"` and a version 2 trace.
+    second_round: bool,
     /// When trace time 0 is, set by the runner as warmup starts.
     start: OnceLock<Instant>,
     /// Requests finished, replayed or failed.
@@ -197,6 +200,28 @@ impl KvReplay {
         };
         let mapper = ObjectMapper::new(&geometry, chunk_tokens)
             .map_err(|e| format!("kv_replay geometry: {e}"))?;
+        // A version 2 trace, filtered through local tiers by `cachesim kv
+        // tiers`: its tiers were sized with the recorded geometry.
+        let tiers = reader.tiers();
+        if let Some(tiers) = tiers {
+            check_tiers_geometry(&cfg.trace, &tiers.geometry, &geometry)?;
+        }
+        // kvtrace's local-tier model is write-through, and a metadata key
+        // that changes how a file must be read takes a new `kvtrace.version`
+        // (kvtrace `TiersMetadata`), so every version 2 file this reader
+        // accepts gets the round.
+        let second_round = cfg.client == KvClient::Lmcache && tiers.is_some();
+        let local_tiers = match tiers {
+            None => "none".to_string(),
+            Some(t) => format!(
+                "{} instances ({}), {} GPU, {} CPU and {} disk chunks each",
+                t.instances,
+                t.router,
+                t.capacities.gpu_chunks,
+                t.capacities.cpu_chunks,
+                t.capacities.disk_chunks
+            ),
+        };
 
         let object_size = mapper.max_object_size();
         if object_size == 0 || object_size > crate::runner::VALUE_POOL_SIZE as u64 {
@@ -234,6 +259,9 @@ impl KvReplay {
                 format!("open-loop at {}x", cfg.speedup)
             },
             write_rule = cfg.write_rule.as_str(),
+            version = reader.version(),
+            local_tiers,
+            second_exists_round = second_round,
             "kv replay trace opened"
         );
 
@@ -256,6 +284,7 @@ impl KvReplay {
             store_queue: cfg.store_queue,
             max_objects,
             ttl_secs,
+            second_round,
             start: OnceLock::new(),
             finished: AtomicUsize::new(0),
             fatal_error: OnceLock::new(),
@@ -406,6 +435,16 @@ impl KvReplay {
         .expect("writing to a Vec cannot fail");
     }
 
+    /// Indices into `req`'s objects of the GETs a lookup hit of
+    /// `lookup_hit` chunks sends: every object of the hit chunks except
+    /// those of the first `gpu_skip_chunks` (version 2), which the GPU holds
+    /// and the engine does not load.
+    fn get_range(&self, req: &Request, lookup_hit: usize) -> std::ops::Range<usize> {
+        let ranks = self.mapper.sharding().ranks as usize;
+        let skip = (req.gpu_skip_chunks as usize).min(lookup_hit);
+        skip * ranks..lookup_hit * ranks
+    }
+
     fn write_row(&self, req: &Request, lag_ns: Option<u64>, o: &Outcome, recorded: bool) {
         let Some(ref log) = self.log else {
             return;
@@ -415,7 +454,7 @@ impl KvReplay {
         let mut w = log.lock().unwrap();
         if let Err(e) = writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             req.req_id,
             req.timestamp,
             lag,
@@ -435,6 +474,9 @@ impl KvReplay {
             queue,
             o.ready_ns,
             u8::from(o.store_dropped),
+            req.local_chunks,
+            req.gpu_skip_chunks,
+            o.exists,
         ) {
             tracing::error!("kv_replay requests_out: {e}");
         }
@@ -518,9 +560,11 @@ fn spawn_reader(
 /// The model geometry `cfg` describes.
 ///
 /// Hybrid models (linear-attention layers with a recurrent state) are
-/// rejected: kvtrace's hybrid geometry is an approximation whose object
-/// sizes, allowed chunk length and snapshot count differ from vLLM and
-/// LMCache (kvtrace `objects` module docs, "Hybrid models").
+/// rejected. kvtrace sizes their objects and places their state snapshots
+/// as vLLM v0.31.0 and LMCache v0.5.5 do, but the replay's lookup and load
+/// take one KV object per chunk and rank ([`lookup_prefix`]) and have no
+/// handling for state objects. A version 2 trace cannot carry one either:
+/// kvtrace's local tiers refuse recurrent state.
 pub fn geometry(cfg: &crate::config::KvReplay) -> Result<Geometry, String> {
     let sizes = match (&cfg.model_config, cfg.kv_bytes_per_token) {
         (Some(path), _) => ModelSizes::from_config_file(path, cfg.kv_dtype.as_deref())
@@ -535,8 +579,8 @@ pub fn geometry(cfg: &crate::config::KvReplay) -> Result<Geometry, String> {
     if sizes.state_bytes_per_sequence > 0 {
         return Err(format!(
             "kv_replay: the model is a hybrid with {} recurrent-state bytes per sequence. \
-             Hybrid models are not supported: kvtrace's hybrid geometry is an approximation \
-             (object sizes, chunk length and snapshot count differ from vLLM and LMCache)",
+             Hybrid models are not supported: the replay looks up and loads one KV object per \
+             chunk and rank and does not handle recurrent-state objects",
             sizes.state_bytes_per_sequence
         ));
     }
@@ -547,6 +591,40 @@ pub fn geometry(cfg: &crate::config::KvReplay) -> Result<Geometry, String> {
         .sharding()
         .map_err(|e| format!("kv_replay geometry: {e}"))?;
     Ok(geometry)
+}
+
+/// Refuse a version 2 trace whose recorded geometry gives other objects or
+/// sizes than the config's: `cachesim kv tiers` converted its byte
+/// capacities to chunks with the recorded one (cachesim
+/// `docs/design/local-tiers.md`, "What each consumer must do").
+fn check_tiers_geometry(
+    trace: &std::path::Path,
+    recorded: &kvtrace::TiersGeometry,
+    config: &Geometry,
+) -> Result<(), String> {
+    let err = |e: kvtrace::Error| format!("kv_replay trace {}: {e}", trace.display());
+    if recorded.sizes_match(config).map_err(err)? {
+        return Ok(());
+    }
+    let sharding = config.sharding().map_err(err)?;
+    Err(format!(
+        "kv_replay trace {}: the geometry recorded under kvtrace.tiers.geometry \
+         (kv_bytes_per_token {}, mla {}, tp {}: {} ranks of {} KV bytes per token) differs \
+         from the config's (kv_bytes_per_token {}, mla {}, tp {}: {} ranks of {} KV bytes \
+         per token); the filter sized its tiers with the recorded one, so set the config to \
+         match it",
+        trace.display(),
+        recorded.kv_bytes_per_token,
+        recorded.mla,
+        recorded.tp,
+        recorded.ranks,
+        recorded.kv_bytes_per_token_per_rank,
+        config.sizes.kv_bytes_per_token,
+        config.sizes.mla,
+        config.tp,
+        sharding.ranks,
+        sharding.kv_per_token,
+    ))
 }
 
 /// See [`KvReplay::dma_buffer_capacity`].
@@ -620,6 +698,9 @@ struct Outcome {
     ready_ns: u64,
     /// The store was dropped at a full store queue; nothing of it was sent.
     store_dropped: bool,
+    /// EXISTS sent: the lookup's, and LMCache's second round
+    /// (`second_exists`) when it ran.
+    exists: usize,
 }
 
 /// Why a trace request did not complete.
@@ -1116,10 +1197,10 @@ impl KvDispatcher {
         }
     }
 
-    /// Queue one GET task per object of `job`'s first `gets` objects.
-    fn queue_load(&self, job: &Rc<LoadJob>, gets: usize) {
+    /// Queue one GET task per object `gets` indexes in `job`'s objects.
+    fn queue_load(&self, job: &Rc<LoadJob>, gets: std::ops::Range<usize>) {
         let at = self.connect_failures.get();
-        self.gets.borrow_mut().extend((0..gets).map(|i| Task {
+        self.gets.borrow_mut().extend(gets.map(|i| Task {
             op: TaskOp::Get(Rc::clone(job), i),
             failures_at: at,
             dead_handovers: 0,
@@ -1575,9 +1656,11 @@ impl Scratch {
         // RequestReader rejects chunk ids that do not fit an object id (2^48
         // or more) as it reads each row.
         self.objects.clear();
+        // `chunk_index` stays a position in `chunks`; a version 2 request's
+        // prompt position adds `local_chunks`.
         self.objects.extend(
             kv.mapper
-                .objects(&req.chunks)
+                .objects_with(&req.chunks, kvtrace::Prefill::of(req))
                 .expect("RequestReader rejects chunk ids >= 2^48"),
         );
         self.keys.clear();
@@ -1988,8 +2071,15 @@ fn record_outcome(req: &Request, o: &Outcome) {
     metrics::KV_INPUT_TOKENS.add(u64::from(req.input_tokens));
     metrics::KV_CACHED_TOKENS.add(o.cached_tokens);
     metrics::KV_NEW_TOKENS.add(o.new_tokens);
+    if o.full_hit {
+        metrics::KV_FULL_HITS.increment();
+    }
     if req.chunks.is_empty() {
-        metrics::KV_NO_FULL_CHUNK.increment();
+        // A version 2 request whose every full chunk the local tiers served
+        // sent nothing, but had full chunks.
+        if req.local_chunks == 0 {
+            metrics::KV_NO_FULL_CHUNK.increment();
+        }
         return;
     }
     metrics::KV_LOOKUPS.increment();
@@ -2000,9 +2090,6 @@ fn record_outcome(req: &Request, o: &Outcome) {
     }
     if o.lookup_hit == 0 {
         metrics::KV_CHUNK0_MISSES.increment();
-    }
-    if o.full_hit {
-        metrics::KV_FULL_HITS.increment();
     }
     if o.gets > 0 {
         metrics::KV_LOADS.increment();
@@ -2039,6 +2126,9 @@ async fn lookup(
     };
     s.sets.clear();
     if req.chunks.is_empty() {
+        // Shorter than one chunk, or (version 2) every full chunk was served
+        // by the local tiers: nothing is sent.
+        settle(&mut o, kv, req);
         return Ok(o);
     }
 
@@ -2095,6 +2185,7 @@ async fn lookup(
         }
     };
     note_lookup(n, tx_bytes);
+    o.exists = n;
     s.exists.clear();
     for v in values {
         match v {
@@ -2180,9 +2271,18 @@ async fn load(
 }
 
 /// Fill in the tokens served and computed for a request whose loaded prefix
-/// is `o.hit` chunks.
-fn settle(o: &mut Outcome, kv: &KvReplay, input: u64) {
-    o.cached_tokens = cached_tokens(o.hit as u64, kv.chunk_tokens, input);
+/// is `o.hit` chunks of `req.chunks`.
+///
+/// With a version 2 trace the cached prefix also holds the `local_chunks`
+/// the local tiers served, which precede `chunks`, and at least the first
+/// `gpu_skip_chunks` of `chunks`, which the GPU holds whether or not the
+/// remote does: vLLM computes from the longer of its own hit and LMCache's.
+/// `o.hit` is raised to the GPU's skip, so `hit_chunks` counts it.
+fn settle(o: &mut Outcome, kv: &KvReplay, req: &Request) {
+    let input = u64::from(req.input_tokens);
+    o.hit = o.hit.max(req.gpu_skip_chunks as usize);
+    let prefix = u64::from(req.local_chunks) + o.hit as u64;
+    o.cached_tokens = cached_tokens(prefix, kv.chunk_tokens, input);
     // `cached_tokens` never exceeds its input; the subtraction is checked so
     // a regression there fails loudly in tests instead of panicking a
     // connection task in a debug build or wrapping the counter in release.
@@ -2192,7 +2292,7 @@ fn settle(o: &mut Outcome, kv: &KvReplay, input: u64) {
         o.cached_tokens
     );
     o.new_tokens = input.saturating_sub(o.cached_tokens);
-    o.full_hit = input > 0 && (o.hit as u64).saturating_mul(kv.chunk_tokens) >= input;
+    o.full_hit = input > 0 && prefix.saturating_mul(kv.chunk_tokens) >= input;
 }
 
 /// Look up and load one trace request, and choose its SETs (`s.sets`).
@@ -2216,16 +2316,19 @@ async fn run_request(
         return Ok(o);
     }
 
-    // 2. Load: GET every object of the hit prefix.
-    let gets = o.lookup_hit * kv.mapper.sharding().ranks as usize;
-    if gets > 0 {
+    // 2. Load: GET every object of the hit prefix, after the GPU's skip.
+    let gets = kv.get_range(req, o.lookup_hit);
+    if !gets.is_empty() {
         let t0 = Instant::now();
-        let found = load(client, inflight, s, 0..gets, ctx.pipeline_depth).await?;
+        if kv.second_round && req.local_chunks > 0 {
+            o.exists += second_exists(client, inflight, s, gets.clone()).await?;
+        }
+        let found = load(client, inflight, s, gets.clone(), ctx.pipeline_depth).await?;
         if let Some(cut) = found.cut {
             o.hit = o.hit.min(cut);
         }
         o.get_nil = found.nil;
-        o.gets = gets;
+        o.gets = gets.len();
         o.load_ns = t0.elapsed().as_nanos() as u64;
     }
     o.ready_ns = Instant::now()
@@ -2243,7 +2346,7 @@ async fn run_request(
         o.store_ns = t0.elapsed().as_nanos() as u64;
     }
 
-    settle(&mut o, kv, u64::from(req.input_tokens));
+    settle(&mut o, kv, req);
     Ok(o)
 }
 
@@ -2267,17 +2370,17 @@ async fn run_request_vllm(
     if req.chunks.is_empty() {
         return Ok(o);
     }
-    let gets = o.lookup_hit * kv.mapper.sharding().ranks as usize;
+    let gets = kv.get_range(req, o.lookup_hit);
     // The tasks read the request's keys after this connection has taken the
     // next request, so they get the objects and this connection a new
     // `Scratch`.
-    let objects = (gets > 0 || !s.sets.is_empty()).then(|| Rc::new(std::mem::take(s)));
+    let objects = (!gets.is_empty() || !s.sets.is_empty()).then(|| Rc::new(std::mem::take(s)));
     if let Some(ref objects) = objects
-        && gets > 0
+        && !gets.is_empty()
     {
         let t0 = Instant::now();
-        let job = LoadJob::new(Rc::clone(objects), gets, o.lookup_hit);
-        dispatch.queue_load(&job, gets);
+        let job = LoadJob::new(Rc::clone(objects), gets.len(), o.lookup_hit);
+        dispatch.queue_load(&job, gets.clone());
         LoadWait {
             job: &job,
             dispatch,
@@ -2291,7 +2394,7 @@ async fn run_request_vllm(
         }
         o.hit = job.cut.get();
         o.get_nil = job.get_nil.get();
-        o.gets = gets;
+        o.gets = gets.len();
         o.load_ns = t0.elapsed().as_nanos() as u64;
     }
     o.ready_ns = Instant::now()
@@ -2300,7 +2403,7 @@ async fn run_request_vllm(
     if let (Some(ttl), Some(objects)) = (kv.ttl_secs, objects.as_deref()) {
         refresh(client, ttl, inflight, objects, gets).await?;
     }
-    settle(&mut o, kv, u64::from(req.input_tokens));
+    settle(&mut o, kv, req);
     match objects {
         Some(objects) if !objects.sets.is_empty() => *queued = Some(objects),
         // Every GET task has been dropped, so the buffers come back.
@@ -2376,29 +2479,80 @@ async fn store(
     Ok(())
 }
 
-/// With `idle_ttl`: reset the TTL of the first `n` objects of `s`, those
-/// whose GETs were sent, to `ttl` seconds with one pipeline of EXPIRE. Sent
-/// after the load and after `ready_ns` is taken, so it is in no lookup, load
-/// or ready time, and before the request's stores. An EXPIRE answering 0 (the
-/// object expired or was evicted since its GET) is not an error.
+/// With `idle_ttl`: reset the TTL of the objects `gets` indexes in `s`,
+/// those whose GETs were sent, to `ttl` seconds with one pipeline of EXPIRE.
+/// With a version 2 trace that leaves out the chunks of the GPU's skip
+/// (`gpu_skip_chunks`), which are sent no GET. Sent after the load and after
+/// `ready_ns` is taken, so it is in no lookup, load or ready time, and before
+/// the request's stores. An EXPIRE answering 0 (the object expired or was
+/// evicted since its GET) is not an error.
 async fn refresh(
     client: &mut ringline_redis::Client,
     ttl: u64,
     inflight: &mut InFlight,
     s: &Scratch,
-    n: usize,
+    gets: std::ops::Range<usize>,
 ) -> Result<(), Failure> {
+    let ttl_arg = ttl.to_string();
+    key_pipeline(
+        client,
+        inflight,
+        s,
+        gets,
+        b"EXPIRE",
+        Some(ttl_arg.as_bytes()),
+    )
+    .await
+}
+
+/// With `client = "lmcache"` and a version 2 trace whose request had a local
+/// hit (`local_chunks > 0`) and GETs to send: LMCache's second round of
+/// remote existence checks, one EXISTS per object `gets` indexes in `s`,
+/// in one pipeline, before the GETs. When a lookup's hits span more than one
+/// backend, LMCache's retrieve does not reuse the lookup's mapping and runs
+/// `batched_contains` again over the chunks it is to load
+/// (`lmcache/v1/cache_engine.py:1743-1751`, cachesim
+/// `docs/design/local-tiers.md`, "What it computes"). The replies are
+/// checked to be integers and otherwise not used: the GETs that follow find
+/// what the server holds. Returns the EXISTS sent.
+async fn second_exists(
+    client: &mut ringline_redis::Client,
+    inflight: &mut InFlight,
+    s: &Scratch,
+    gets: std::ops::Range<usize>,
+) -> Result<usize, Failure> {
+    let n = gets.len();
+    key_pipeline(client, inflight, s, gets, b"EXISTS", None).await?;
+    Ok(n)
+}
+
+/// Send `cmd <key>` (with `arg` after the key, if given) for each object
+/// `objects` indexes in `s`, in one pipeline, after the request's lookup has
+/// been answered, and check that every reply is an integer. An EXISTS is
+/// also counted in `kv_exists`.
+async fn key_pipeline(
+    client: &mut ringline_redis::Client,
+    inflight: &mut InFlight,
+    s: &Scratch,
+    objects: std::ops::Range<usize>,
+    cmd: &'static [u8],
+    arg: Option<&[u8]>,
+) -> Result<(), Failure> {
+    let n = objects.len();
     if n == 0 {
         return Ok(());
     }
-    let ttl_arg = ttl.to_string();
-    let ttl_arg = ttl_arg.as_bytes();
+    let name = String::from_utf8_lossy(cmd);
     let mut pipeline = client.pipeline();
     let mut tx_bytes = 0u64;
-    for i in 0..n {
+    for i in objects {
         let key = s.key(i);
-        tx_bytes += expire_len(key.len(), ttl_arg.len()) as u64;
-        pipeline = pipeline.cmd(&resp_proto::Request::cmd(b"EXPIRE").arg(key).arg(ttl_arg));
+        tx_bytes += command_len(cmd.len(), key.len(), arg.map(<[u8]>::len)) as u64;
+        let mut command = resp_proto::Request::cmd(cmd).arg(key);
+        if let Some(arg) = arg {
+            command = command.arg(arg);
+        }
+        pipeline = pipeline.cmd(&command);
     }
     let fired_at = Instant::now();
     for _ in 0..n {
@@ -2408,7 +2562,14 @@ async fn refresh(
         .await
         .map_err(|failed| Failure::Disconnect(failed.close(client)))?;
     inflight.forget_newest(n);
-    // The server has answered this request's EXISTS and GETs, so a closed
+    let note = |n: usize, tx_bytes: u64| {
+        if cmd == b"EXISTS" {
+            note_lookup(n, tx_bytes);
+        } else {
+            note_sent(n, tx_bytes);
+        }
+    };
+    // The server has answered this request's lookup, so a closed
     // connection drops the connection and fails the request, as in `load`,
     // rather than handing the request back (`Failure::Closed`).
     let values = match replies {
@@ -2424,8 +2585,8 @@ async fn refresh(
         }
         Err(ringline_redis::Error::Redis(msg)) => {
             // `execute` read every reply before returning the error.
-            tracing::debug!("kv replay: EXPIRE error reply: {msg}");
-            note_sent(n, tx_bytes);
+            tracing::debug!("kv replay: {name} error reply: {msg}");
+            note(n, tx_bytes);
             metrics::REQUEST_ERRORS.increment();
             return Err(Failure::Request);
         }
@@ -2433,14 +2594,14 @@ async fn refresh(
             return Err(Failure::Disconnect(DisconnectReason::Eof));
         }
         Err(e) => {
-            tracing::debug!("kv replay: EXPIRE pipeline failed: {e}");
+            tracing::debug!("kv replay: {name} pipeline failed: {e}");
             return Err(Failure::Disconnect(DisconnectReason::RecvError));
         }
     };
-    note_sent(n, tx_bytes);
+    note(n, tx_bytes);
     for v in values {
         if !matches!(v, resp_proto::Value::Integer(_)) {
-            tracing::debug!("kv replay: unexpected EXPIRE reply {v:?}");
+            tracing::debug!("kv replay: unexpected {name} reply {v:?}");
             metrics::REQUEST_ERRORS.increment();
             return Err(Failure::Request);
         }
@@ -2448,12 +2609,12 @@ async fn refresh(
     Ok(())
 }
 
-/// Encoded length of `EXPIRE <key> <ttl>` with a `key_len`-byte key and a
-/// `ttl_len`-digit TTL: `*3\r\n$6\r\nEXPIRE\r\n`, then each argument as
-/// `$<len>\r\n<arg>\r\n`.
-fn expire_len(key_len: usize, ttl_len: usize) -> usize {
+/// Encoded length of `<cmd> <key>`, or `<cmd> <key> <arg>` with `arg_len`
+/// given: `*<n>\r\n`, then each argument as `$<len>\r\n<arg>\r\n`.
+fn command_len(cmd_len: usize, key_len: usize, arg_len: Option<usize>) -> usize {
     let arg = |len: usize| 1 + decimal_len(len) + 2 + len + 2;
-    16 + arg(key_len) + arg(ttl_len)
+    let parts = 2 + usize::from(arg_len.is_some());
+    1 + decimal_len(parts) + 2 + arg(cmd_len) + arg(key_len) + arg_len.map_or(0, arg)
 }
 
 /// Count `n` commands of a pipeline (EXISTS or EXPIRE) sent and answered.
@@ -2621,14 +2782,16 @@ mod tests {
             .to_string()
             .len();
         for key_len in [1, 19, 23, 99, 100, 999, 1000, 9999] {
-            let expire = expire_len(key_len, max_ttl_digits);
+            let expire = command_len(6, key_len, Some(max_ttl_digits));
             assert!(
                 expire <= key_len + crate::runner::REQUEST_FRAMING,
                 "{key_len}-byte key: EXPIRE is {expire} bytes"
             );
         }
         // `*3\r\n$6\r\nEXPIRE\r\n$4\r\nkey1\r\n$3\r\n300\r\n`
-        assert_eq!(expire_len(4, 3), 16 + 10 + 9);
+        assert_eq!(command_len(6, 4, Some(3)), 16 + 10 + 9);
+        // `*2\r\n$6\r\nEXISTS\r\n$4\r\nkey1\r\n`, as the lookup counts it.
+        assert_eq!(command_len(6, 4, None), 16 + 10);
     }
 
     #[test]
@@ -2713,15 +2876,7 @@ mod tests {
             std::process::id()
         ));
         let mut w = kvtrace::RequestWriter::create(&path, 16, 1).unwrap();
-        w.write(&Request {
-            timestamp: 0,
-            req_id: 1,
-            input_tokens: 16,
-            output_tokens: 1,
-            chunks: vec![1],
-            session_id: None,
-        })
-        .unwrap();
+        w.write(&Request::new(0, 1, 16, 1, vec![1])).unwrap();
         w.finish().unwrap();
         let mut c = cfg(Some(4));
         c.trace = path.clone();
@@ -2759,15 +2914,7 @@ mod tests {
             std::process::id()
         ));
         let mut w = kvtrace::RequestWriter::create(&path, 16, 1).unwrap();
-        w.write(&Request {
-            timestamp: 7,
-            req_id: 1,
-            input_tokens: 16,
-            output_tokens: 1,
-            chunks: vec![1],
-            session_id: None,
-        })
-        .unwrap();
+        w.write(&Request::new(7, 1, 16, 1, vec![1])).unwrap();
         w.finish().unwrap();
         let mut c = cfg(Some(4));
         c.trace = path.clone();
@@ -2808,14 +2955,7 @@ mod tests {
         });
         let store = |id: u64| {
             Rc::new(StoreTasks {
-                req: Request {
-                    timestamp: 0,
-                    req_id: id,
-                    input_tokens: 64,
-                    output_tokens: 1,
-                    chunks: vec![1, 2, 3, 4],
-                    session_id: None,
-                },
+                req: Request::new(0, id, 64, 1, vec![1, 2, 3, 4]),
                 lag_ns: None,
                 outcome: RefCell::new(Outcome::default()),
                 s: Rc::clone(&s),
@@ -2832,7 +2972,7 @@ mod tests {
                 TaskOp::Set(_, i) => ("SET", i),
             })
         };
-        d.queue_load(&LoadJob::new(Rc::clone(&s), 2, 2), 2);
+        d.queue_load(&LoadJob::new(Rc::clone(&s), 2, 2), 0..2);
         assert!(d.queue_store_tasks(&store(1), None));
         assert_eq!(d.stores_queued.get(), 1);
         // A second store does not fit a queue of one.
