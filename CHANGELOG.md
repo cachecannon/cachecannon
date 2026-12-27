@@ -54,6 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at a newer commit. (#323)
 - Breaking (library): the public `config::KvReplay` gains `idle_ttl`, so code that builds it with a
   struct literal must add it. (#324)
+- `kvtrace` and `cachetrace` come from cachesim 97a53a3 (was 1e3496e). That commit adds kvtrace's
+  converter for the FreeInference agentic trace (`cachesim convert -f freeinference`), which writes
+  a kvtrace version 1 request trace that `[workload.kv_replay]` replays as it is. The request
+  format and `cachetrace` are unchanged, so neither `kv_replay` nor `trace_replay` behaves
+  differently. (#328)
 
 ### Security
 - hdf5-metno is updated from 0.13.0 to 0.15.5 for RUSTSEC-2026-0719 (stack buffer overflow in
