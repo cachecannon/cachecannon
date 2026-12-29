@@ -1,0 +1,12 @@
+# w0607: requests=6859 touches=2626818 distinct=50836 sessions=80 last_req_ms=602497911 week_end_ms=604745105 near_end_sessions=0 (0.00%) near_end_session_touches=0 near_last_request_sessions=1 mutations=253 mutation_no_prev=0 switches=50 first<=last:true
+w0607 unbounded: arm1 2575982 arm4 2575982 per-request equal: true
+w0607 unbounded SessEnd: hits 2566421 (arm1 2575982), loss 9561 chunks on 103 requests, unexplained 0, gaining requests 0, removed sess 60397 mut 0 retouched 9561 (sess 9561) : PASS
+w0607 unbounded SessMut: hits 2565078 (arm1 2575982), loss 10904 chunks on 115 requests, unexplained 0, gaining requests 0, removed sess 33352 mut 28388 retouched 10904 (sess 7777) : PASS
+w0607 exact 0.25% cap 127: arm1 25379 arm4 29632 (>=: true); SessEnd 25218 retouched 545 between false (beats oracle or below lru with retouched deletions); SessMut 25212 retouched 840 between false (beats oracle or below lru with retouched deletions)
+w0607 exact 0.5% cap 254: arm1 176874 arm4 190217 (>=: true); SessEnd 176328 retouched 2778 between false (beats oracle or below lru with retouched deletions); SessMut 176322 retouched 3860 between false (beats oracle or below lru with retouched deletions)
+w0607 exact 1% cap 508: arm1 1892838 arm4 1898317 (>=: true); SessEnd 1889940 retouched 6968 between false (beats oracle or below lru with retouched deletions); SessMut 1889930 retouched 9385 between false (beats oracle or below lru with retouched deletions)
+w0607 exact 1.5% cap 762: arm1 2470565 arm4 2476249 (>=: true); SessEnd 2466674 retouched 8137 between false (beats oracle or below lru with retouched deletions); SessMut 2467104 retouched 10495 between false (beats oracle or below lru with retouched deletions)
+w0607 exact 2% cap 1016: arm1 2511270 arm4 2519327 (>=: true); SessEnd 2507310 retouched 8891 between false (beats oracle or below lru with retouched deletions); SessMut 2507912 retouched 10682 between false (beats oracle or below lru with retouched deletions)
+w0607 exact 3% cap 1525: arm1 2570219 arm4 2575011 (>=: true); SessEnd 2564743 retouched 9339 between false (beats oracle or below lru with retouched deletions); SessMut 2565078 retouched 10904 between false (beats oracle or below lru with retouched deletions)
+w0607 exact 5% cap 2541: arm1 2573075 arm4 2575982 (>=: true); SessEnd 2566421 retouched 9561 between false (beats oracle or below lru with retouched deletions); SessMut 2565078 retouched 10904 between false (beats oracle or below lru with retouched deletions)
+control: PASS

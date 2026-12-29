@@ -8,7 +8,8 @@
   `kv_replay` replays each converted trace to completion against Valkey.
   Decision 2: `[workload.kv_replay] idle_ttl` sends a per-workload idle TTL.
   Measuring it on a server is a NO-GO, from an offline simulation of three of
-  the traces. The DEL of a session's objects when it ends is not started.
+  the traces. A DEL of a session's dead objects passed its offline rule on one
+  cell; no option exists yet.
 
 ## Problem
 
@@ -192,7 +193,7 @@ These are functional checks at 4 KiB objects with no capacity limit, not a
 capacity study; object size does not change which chunks hit when nothing
 is evicted.
 
-## Decision 2: session-aware replay (idle TTL: option added, NO-GO for a server measurement from an offline simulation; session-end DEL: not started)
+## Decision 2: session-aware replay (idle TTL: option added, NO-GO for a server measurement from an offline simulation; session-end DEL: offline GO on one cell, option not built)
 
 Considered, in two parts:
 
@@ -284,20 +285,34 @@ replay at that `speedup` fits the time available. FreeInference week 2026-06-07
 met the first condition and not the last; its own reopen conditions are in
 [2026-12-29-ttl-sampled-eviction.md](2026-12-29-ttl-sampled-eviction.md).
 
-### Session-end DEL: not started
+### Session-end DEL: offline GO on one cell (2026-12-29)
 
-The session-end DEL needs no server support, but no trace marks session
-end. Qwen-Bailian has no end-of-session field. A converter can mark each
-session's last request, but in a two-hour sample that also marks sessions that
-were still open when the window ended. The paper's analysis frees a session's
-blocks "at a session's final request" (Appendix A.6). It does not say how that
-request is identified in each trace, or how sessions still open at the end of
-its two-hour window are treated.
+An offline simulation replayed FreeInference weeks 2026-06-07 and 2026-06-28
+at 0.25–5% of distinct chunks, with exact LRU and with the sampled-eviction
+model of [2026-12-29-ttl-sampled-eviction.md](2026-12-29-ttl-sampled-eviction.md)
+([2026-12-29-session-end-del.md](2026-12-29-session-end-del.md)). Subagent
+sessions were dropped, and kept as a check. Each session's last request in the
+week marked its end. At that point its chunks that no other live session had
+touched were deleted, which is looser than "no other session" above. A second
+arm also deleted, at each `transition = 'mutation'`, the previous step's chunks
+past the shared prefix. Sessions ending within 15 minutes of the week's end
+(0 of 80, and 2 of 492) changed no hit count.
 
-Reopen the session-end DEL with the idle TTL, or when a trace marks session
-end: mark each session's last request as A.6's analysis does, and report
-separately the sessions whose last request falls within that workload's idle
-TTL (or, with no TTL, its p90 gap) of the end of the window.
+- With exact LRU both arms lose hits at every capacity on both weeks (−0.006 to
+  −0.885 pp), because deleted chunks are read again: at 1%, 21% and 25% of those
+  the session-end arm deletes, and on 2026-06-28 40% of those deleted at a
+  mutation.
+- With sampled eviction, session end and mutation together gain +4.49 pp at 1%
+  of week 2026-06-07 (20 seeds; +6.17 pp with keys sampled by bucket); session
+  end alone gains +0.87 pp (+1.62 by bucket). On 2026-06-28 neither arm reaches
+  1 pp at 1% or above.
+- In the model the gain grows with `speedup` (+9.44 pp at 300).
+
+The rule set before the run (1 pp under sampled eviction at 1% or more, on
+either week) was met, so a `kv_replay` option is proposed, to be measured
+against Valkey and compared with the model at the same `speedup`. No server has
+been measured. Reopen the exact-LRU case only with a trace that marks a session
+end or an invalidation as permanent.
 
 Run any TTL open loop. A request is due at its trace time divided by `speedup`
 (`src/kvreplay.rs`), so `idle_ttl` is in trace time and the server is sent
