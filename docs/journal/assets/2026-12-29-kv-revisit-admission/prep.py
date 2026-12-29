@@ -147,7 +147,7 @@ def prep_freeinference(req_path, sess_path, out_path):
 
 
 def prep_merged(parts, out_path):
-    """CANNON-135 merge: offset chunk/session ids per workload, stable sort by
+    """Shared-store merge: offset chunk/session ids per workload, stable sort by
     (t_ms, workload index)."""
     all_reqs = []
     chunk_arrays = []

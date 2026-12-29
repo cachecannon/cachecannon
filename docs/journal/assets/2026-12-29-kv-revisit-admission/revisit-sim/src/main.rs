@@ -1,10 +1,10 @@
-//! CANNON-163: KV Revisit write admission vs admit-all in a bounded exact-LRU
-//! KV store. Model follows CANNON-135's ttlsim: equal-size objects, zero
+//! KV Revisit write admission vs admit-all in a bounded exact-LRU KV store.
+//! Model: equal-size objects, zero
 //! request duration, kv_replay `set-from-miss` touch order head to tail (the
 //! tail of the prompt ends most recent), prefix hit = longest prefix of the
 //! request's full chunks present in the store.
 //!
-//! Revisit rule (arXiv 2612.36911 Eq. 2-4, as stated in the task):
+//! Revisit rule (arXiv 2612.36911 Eq. 2-4):
 //! - C counts every full chunk of every request (hits, written, suppressed).
 //! - On completion (= arrival, zero duration) the session's mark M_s = C
 //!   (after this request's chunks are counted) and g_s = [delta < D]
@@ -34,10 +34,10 @@ enum Arm {
     AdmitAll,
     RevisitGated,
     RevisitAlways,
-    /// Diagnostic, not a filed arm: while the gate is on, suppress only
+    /// Diagnostic, added after the first results: while the gate is on, suppress only
     /// requests with no mark (F = 0 only for first requests).
     DiagGatedNoMarkOnly,
-    /// Diagnostic, not a filed arm: while the gate is on, suppress every
+    /// Diagnostic, added after the first results: while the gate is on, suppress every
     /// absent-chunk write (F = 0 for all requests).
     DiagGatedSuppressAll,
 }
@@ -336,7 +336,7 @@ fn main() {
     )
     .unwrap();
     const PCTS: [u64; 6] = [50, 25, 10, 5, 2, 1];
-    // CANNON-135's shared-store capacities (% of 590,144), for the control.
+    // Shared-store capacities (% of 590,144 distinct chunks), for the control.
     const MERGED_CAPS: [u64; 6] = [295_072, 147_536, 59_014, 29_507, 11_802, 5_901];
     for spec in &args[2..] {
         let (name, path) = spec.split_once('=').expect("name=path");
@@ -496,8 +496,7 @@ mod tests {
             (5, 0, &[2]),                 // delta 13-8=5 in [4,8): g0=0 -> suppress
         ]);
         let st = run(&tr, Some(100), Arm::RevisitAlways);
-        // cap 100 but D fixed at the capacity, so redo with D=4 via cap 4?
-        // Use cap = D = 4 below; cap 100 here gives delta < D everywhere.
+        // At cap 100, D = 100: every return has delta < D and is admitted.
         assert_eq!(st.stored_chunks, 1 + 1 + 5 + 1);
         let st = run(&tr, Some(4), Arm::RevisitAlways);
         assert_eq!(st.stored_chunks, 1 + 1 + 5);
@@ -532,7 +531,7 @@ mod tests {
         assert_eq!(st.gate_on_requests, 2);
         assert_eq!(st.stored_chunks, 10);
         assert_eq!(st.evictions, 0);
-        // Admit-all on the same trace stores both and evicts once.
+        // Admit-all on the same trace stores both and evicts twice.
         let a = run(&tr, Some(10), Arm::AdmitAll);
         assert_eq!(a.stored_chunks, 12);
         assert_eq!(a.evictions, 2);
