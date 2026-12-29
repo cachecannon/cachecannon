@@ -284,7 +284,7 @@ impl KvReplayOutput {
             store_queue: kv
                 .stores_queued()
                 .then(|| LatencyOutput::from_stats(kv.stores, &kv.store_queue_time)),
-            del_dead: kv.del_dead_on().then(|| KvDelOutput {
+            del_dead: kv.del_dead_on().then_some(KvDelOutput {
                 mode: kv.del_dead,
                 dels: kv.dels,
                 dels_divergence: kv.dels_divergence,

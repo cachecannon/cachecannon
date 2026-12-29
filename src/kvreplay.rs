@@ -502,7 +502,7 @@ impl KvReplay {
         self.mark_finished();
         metrics::KV_REQUESTS_FAILED.increment();
         let chunks = self.session_done(req);
-        let ranks = self.mapper.sharding().ranks as u64;
+        let ranks = self.mapper.sharding().ranks;
         metrics::KV_DELS_SKIPPED.add(chunks.len() as u64 * ranks);
     }
 
@@ -2217,13 +2217,12 @@ async fn end_request(
     o: &Outcome,
 ) -> Result<(), DisconnectReason> {
     let dead = ctx.kv.session_done(req);
-    if !dead.is_empty() {
-        if let Err(failure) =
+    if !dead.is_empty()
+        && let Err(failure) =
             del_chunks(client, ctx.kv, inflight, &dead, ctx.pipeline_depth, false).await
-        {
-            ctx.kv.fail_counted();
-            return Err(failure.reason());
-        }
+    {
+        ctx.kv.fail_counted();
+        return Err(failure.reason());
     }
     finish(ctx.kv, ctx.shared, req, lag_ns, o);
     Ok(())
@@ -2387,14 +2386,13 @@ async fn drive_tasks<T: TaskTransport>(
                         // The request's last SET: its session-end DEL, if
                         // any, goes on this connection.
                         let dead = ctx.kv.session_done(&job.req);
-                        if !dead.is_empty() {
-                            if let Err(failure) = client
+                        if !dead.is_empty()
+                            && let Err(failure) = client
                                 .del_chunks(ctx.kv, &mut inflight, &dead, ctx.pipeline_depth)
                                 .await
-                            {
-                                ctx.kv.fail_counted();
-                                return Err(failure.reason());
-                            }
+                        {
+                            ctx.kv.fail_counted();
+                            return Err(failure.reason());
                         }
                         job.complete(ctx.kv, ctx.shared);
                     }
@@ -3255,6 +3253,58 @@ mod tests {
         assert_eq!(command_len(6, 4, Some(3)), 16 + 10 + 9);
         // `*2\r\n$6\r\nEXISTS\r\n$4\r\nkey1\r\n`, as the lookup counts it.
         assert_eq!(command_len(6, 4, None), 16 + 10);
+    }
+
+    /// `del_dead`'s tracker: a divergence candidate another live session
+    /// touched is dropped when the DEL is decided, and a session ends only
+    /// once its last request has been claimed and every request claimed
+    /// before it is done too, whatever order they finish in.
+    #[test]
+    fn a_session_ends_when_its_last_request_and_every_earlier_one_are_done() {
+        let req = |id: u64, session: u64, chunks: &[u64]| {
+            let mut r = Request::new(id as i64, id, 0, 1, chunks.to_vec());
+            r.session_id = Some(session);
+            r
+        };
+        let dead = DeadTracker {
+            divergence: true,
+            state: Mutex::new(DeadState {
+                unclaimed: HashMap::from([(1, 2), (2, 1)]),
+                ..Default::default()
+            }),
+        };
+        let claim = |r: &Request| dead.state.lock().unwrap().claimed(r, true);
+        let done = |s: u64| dead.state.lock().unwrap().done(s);
+        assert!(claim(&req(1, 1, &[1, 2, 3])).is_empty());
+        assert!(claim(&req(2, 2, &[3])).is_empty());
+        // Session 1's last request diverges after chunk 1; chunk 4 is its own.
+        let diverge = claim(&req(3, 1, &[1, 4]));
+        assert_eq!(diverge, [2, 3]);
+        // Chunk 3 is held by live session 2.
+        assert_eq!(dead.divergence_dels(&diverge), [2]);
+        // Request 3 finishes first: request 1 is still outstanding.
+        assert!(done(1).is_empty());
+        assert_eq!(done(1), [1, 2, 4]);
+        assert_eq!(done(2), [3]);
+        let st = dead.state.lock().unwrap();
+        assert!(st.live.is_empty() && st.refs.is_empty() && st.unclaimed.is_empty());
+    }
+
+    /// `del_dead`'s DELs are fired like the GETs and SETs, at most
+    /// `pipeline_depth` in flight, and the send pool holds `max_key_len() +
+    /// REQUEST_FRAMING` bytes (plus the value) per request of a batch
+    /// (`SendLoad`), so a DEL must fit in that without a value.
+    #[test]
+    fn a_del_fits_the_send_pool_sizing() {
+        for key_len in [1, 19, 23, 99, 100, 999, 1000, 9999] {
+            let del = command_len(3, key_len, None);
+            assert!(
+                del <= key_len + crate::runner::REQUEST_FRAMING,
+                "{key_len}-byte key: DEL is {del} bytes"
+            );
+        }
+        // `*2\r\n$3\r\nDEL\r\n$4\r\nkey1\r\n`
+        assert_eq!(command_len(3, 4, None), 4 + 9 + 10);
     }
 
     #[test]
