@@ -1,0 +1,15 @@
+[package]
+name = "revisit-sim"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[features]
+# Deliberate break: the gated arm ignores the gate (behaves as revisit-always).
+break-gate = []
+# Deliberate break: a present chunk is not refreshed on a hit.
+break-refresh = []
+
+[profile.release]
+debug = false
