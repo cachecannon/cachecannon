@@ -12,6 +12,8 @@ Conventions:
   Never invent figures. If a detail isn't in the source, say so or omit it.
 - NO-GOs and dead-ends are first-class entries — record the mechanism and the
   condition under which to reopen.
+- Source and data needed to reproduce an entry go in `assets/<entry name>/`. CI
+  does not build or test them.
 - Issues/PRs are the task layer; this journal is the narrative/decision layer.
   Link them together; don't let a PR be the only record of a non-trivial effort.
 
@@ -19,6 +21,7 @@ Conventions:
 
 | Date | Effort | Status |
 |------|--------|--------|
+| 2026-12-29 | [KV Revisit write admission vs admit-all LRU, offline](2026-12-29-kv-revisit-admission.md) | CLOSED — GO: on traceA, gated revisit admission beats LRU by +1.384 pp at 2% and +3.596 pp at 1% of distinct chunks, but gate-only suppression gets +1.563 / +3.334 pp; it loses on coder and thinking; on FreeInference week 2026-06-28 the gate is on for 0.21% of requests at 1% and never above |
 | 2026-12-29 | [Open-loop `kv_replay`: session overlap and lost cached tokens across speedup](2026-12-29-open-loop-session-overlap.md) | CLOSED — against an unbounded Valkey on loopback, no Bailian coder or traceA request started before its session's previous request had stored, at speedup 1 (coder only), 30, 100 or 300; open release lost at most 0.0062% (coder) and 0.047% (traceA) of the in-order bound, all on sessions' first requests, and the loss showed no steady growth from 30 to 300 (one run per arm except coder at 30). No product change |
 | 2026-12-27 | [Replaying a FreeInference agentic-trace week with `kv_replay`](2026-12-27-freeinference-replay.md) | CLOSED — `kvtrace`/`cachetrace` at cachesim 97a53a3 (`convert -f freeinference`); week 2026-06-07 converts to 6,859 requests and 50,836 distinct chunks with 0 chaining violations, and replays against Valkey 8.1.13 with 0 failed requests, 50,836 keys, and 659,386,880 of 673,339,901 input tokens cached, 64,512 below the unbounded in-order bound (the 252 chunks stored twice) |
 | 2026-12-21 | [Session-linked KV traces for `kv_replay`, and session-aware replay](2026-12-21-kv-trace-sessions.md) | OPEN — the Qwen-Bailian converter shipped (pelikan-io/cachesim#23, cachecannon #323); its ids are prefix-chained in two of the four files and per-block in the other two, so chunks are keyed on the whole prefix. All four traces replay against Valkey with 0 failed requests and 44–65% of prompt tokens cached. Session-aware replay: `idle_ttl` added; a server measurement of it is a NO-GO (in an offline simulation the p90 TTLs gain at most 0.19 pp of chunk hits). DEL at session end not started |
