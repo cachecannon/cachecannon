@@ -305,7 +305,7 @@ fn kv_replay_open_loop_follows_the_trace_clock() {
             ..Default::default()
         });
         // Trace times 0, 1800 and 3600 ms at speedup 3: due at 0, 600 and
-        // 1200 ms. The request timeout is raised above the 800 ms SET.
+        // 1200 ms. The 5 s request timeout leaves room for the 800 ms SET.
         let rows = replay_on(
             &server,
             &[
@@ -326,21 +326,21 @@ fn kv_replay_open_loop_follows_the_trace_clock() {
             );
         }
 
-        // The lag is how late a request started after its due time, and the
-        // check above accepts up to 50 ms. The slack is the time from a
-        // request's start to the server reading its lookup, which a loaded
-        // host can stretch; an earlier lookup that is late narrows the gap,
-        // so there is more room below than above. The gap between two
-        // lookups is accepted from 510 ms + d to 680 ms + d, where d is the
-        // later request's lag minus the earlier one's (between -50 and +50
-        // ms). Each gap check below rejects every regression below at every
-        // accepted lag, and the lag check rejects the one it can see:
-        // - back to back (gap near 0), `speedup` applied as 4 (450 ms), 2
-        //   (900 ms) or ignored (1800 ms): the gap check;
-        // - a wait for the 800 ms SET after the lag is computed (gap of 800
-        //   ms or more): the gap check;
-        // - a wait for the SET before the request starts (about 200 ms
-        //   late): the lag check, since the wait is recorded as lag.
+        // The lag is how late a request started after its due time; the check
+        // above accepts less than 50 ms. The server reads a lookup some time
+        // after the request starts, and the slack below allows for the
+        // difference in that time between two requests. With d the later
+        // request's lag minus the earlier one's, a gap is accepted from
+        // 510 ms + d to 680 ms + d.
+        //
+        // The gap check rejects:
+        // - requests sent back to back: a gap near 0;
+        // - `speedup` applied as 4, 2 or 1: gaps near 450, 900 or 1800 ms + d;
+        // - a request that waits for the first SET after its lag is computed:
+        //   a gap of 800 ms or more, above the largest upper bound, 730 ms.
+        // The lag check rejects a request that waits for that SET before it
+        // starts: it is 200 ms late or more, and d hides the wait from the gap
+        // check.
         let log = server.log();
         let lookup_at = |chunk: u64| {
             log.iter()
