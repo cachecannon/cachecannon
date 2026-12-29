@@ -432,8 +432,8 @@ request's chunks with its session's previous request's. A trace with a
 request that has no `session_id`, and a version 2 trace, are refused. On
 FreeInference week 2026-06-07 the derived divergence is every `mutation` that
 changes a chunk plus 35 of the 50 `switch` requests; in the offline model
-that gives the same gain over LRU within 0.4 pp
-(`docs/journal/2026-12-29-session-end-del.md`).
+that gains 0.374 pp more over LRU than the mutation rule at 1% of the
+distinct chunks (`docs/journal/2026-12-21-kv-trace-sessions.md`, Decision 2).
 
 **The order.** One tracker, shared by every worker, counts per chunk the live
 sessions that have touched it. A request is entered as it is claimed, under
