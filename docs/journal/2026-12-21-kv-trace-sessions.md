@@ -10,6 +10,9 @@
   Measuring it on a server is a NO-GO, from an offline simulation of three of
   the traces. A DEL of a session's dead objects passed its offline rule on one
   cell; `[workload.kv_replay] del_dead` sends it. No server has been measured.
+  Decision 3: the LMCache agentic dataset converts with session-sequential
+  timestamps (pelikan-io/cachesim#39); `kv_replay` has no mode that honours
+  them yet.
 
 ## Problem
 
@@ -365,3 +368,66 @@ Run any TTL open loop. A request is due at its trace time divided by `speedup`
 (`src/kvreplay.rs`), so `idle_ttl` is in trace time and the server is sent
 `idle_ttl / speedup`. Closed loop (`speedup = 0`) ignores timestamps, so a TTL
 there has no relation to the trace's gaps, and config load refuses it.
+
+## Decision 3: timestamps for the LMCache agentic dataset (session-sequential)
+
+ZipBack (arXiv 2612.34404) replays the SWE-bench part of the LMCache Agentic
+Dataset Collection (https://huggingface.co/datasets/sammshen/lmcache-agentic-traces,
+CC BY 4.0, revision `6e043b9e89865df3aec19fd5679286b683bfd70e`). Its rows have
+no absolute times. Each has `pre_gap`, the seconds from the previous response's
+last streamed token to this request, which the dataset's README says "does not
+include LLM inference time — that depends on the serving system being
+benchmarked". `cachesim convert -f lmcache-agentic` (pelikan-io/cachesim#39,
+e294ea3) therefore has to choose the timestamps it writes:
+
+- **Open loop:** each request follows the previous one by an assumed latency
+  plus `pre_gap` (`--timing open-loop`, with the latency model in the footer).
+- **Session-sequential:** latency is taken as zero, so a session's consecutive
+  requests are exactly `pre_gap` apart, and a replayer is meant to start each
+  one that long after the previous one finishes.
+
+**Decision: session-sequential, the converter's default.** The other option
+writes a guess about the system under test into the trace, and a replay against
+a faster or slower store would keep the guess's arrival times. Waiting for the
+previous request is a replay rule, so it belongs in `kv_replay`.
+
+`kv_replay` has no such mode yet. Replayed open loop, this trace is not the
+workload's timing: a session's requests can overlap, and by default all sessions
+start at 0. The footer records `timestamps_wall_clock = false`.
+
+### Converter facts
+
+Qwen/Qwen3-14B tokenizer and chat template at
+`40c069824f4251a91eefaf281ebe4c544efd3e18`, 256-token chunks. The command is in
+cachesim's README, "Converting the LMCache agentic dataset" (`--source swebench
+--chunk-tokens 256`):
+
+- The files hold 24,880 rows in 767 sessions: SWE-bench 665, GAIA 94, WildClaw
+  8. The dataset's README says 24,881 rows and 787 sessions (669, 85 and 10 by
+  source, which sum to 764).
+- The SWE-bench part is 23,356 requests, 581,342,352 input tokens, 2,259,206
+  full chunks and 64,387 distinct; the last request is at 1,557.9 s.
+  ZipBack's workload table gives the same 665 sessions and 23,356 turns.
+- Of its 22,691 requests after a session's first, 12 do not extend their
+  predecessor's full chunks. The template rewrote no earlier turn. In those 12
+  the previous response is missing from the input. That is true of 1,779
+  requests in all, counted by a separate script (not kept) that rendered every
+  row with jinja2 and compared each prompt's text with its predecessor's; in the
+  others the difference falls in the partial chunk the converter drops.
+- Tool-call arguments are rendered as the dataset's JSON strings, which is what
+  `transformers` does when it is given strings. vLLM (v0.31.0) parses them into
+  objects first. Of every 20th row of the dataset, 86 of the 128 SWE-bench Sonnet
+  prompts would tokenize differently there, and none of the 1,040 MiniMax and
+  DeepSeek prompts. For those Sonnet sessions the chunks are not exactly what
+  vLLM would store.
+
+### Completion check
+
+cachecannon at 1cea797, built with `--features ringline/force-mio` because the
+host's 8 MiB memlock limit refused io_uring, replayed the SWE-bench part against
+Valkey 8.1.13 on loopback (`maxmemory 1gb`, allkeys-lru): open loop at
+`speedup = 30`, 64 connections, 4 threads, `pipeline_depth = 32`,
+`kv_bytes_per_token = 16`, `set-from-miss`. All 23,356 requests were replayed
+with none failed, 0 evictions, and 64,387 keys, equal to the trace's distinct
+chunks; 95.7% of input tokens were cached. Schedule lag reached 40.5 s with all
+sessions starting at once, so this is not a timing measurement.
