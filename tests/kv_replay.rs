@@ -225,6 +225,7 @@ fn kv_replay_rejects_a_hybrid_model() {
             load_connections: 0,
             store_queue: None,
             idle_ttl: None,
+            del_dead: Default::default(),
         };
         cachecannon::kvreplay::geometry(&cfg).unwrap();
         std::fs::remove_file(&dense).unwrap();
@@ -2921,4 +2922,237 @@ fn kv_replay_version_2_refuses_a_different_recorded_geometry() {
             assert!(!err.contains("  "), "{err}");
         },
     );
+}
+
+// ── del_dead ─────────────────────────────────────────────────────────────
+
+/// A trace request of `session`.
+fn session_request(req_id: u64, session: u64, chunks: &[u64]) -> kvtrace::Request {
+    let mut r = request(
+        req_id,
+        req_id as i64,
+        chunks,
+        chunks.len() as u32 * CHUNK_TOKENS + 1,
+    );
+    r.session_id = Some(session);
+    r
+}
+
+/// Position in the server's log of the first `cmd` of `chunk`.
+fn log_pos(server: &Server, cmd: &str, chunk: u64) -> usize {
+    server
+        .log()
+        .iter()
+        .position(|o| o.cmd == cmd && o.key == key(chunk, 0))
+        .unwrap_or_else(|| panic!("no {cmd} of chunk {chunk}"))
+}
+
+/// Session 1 touches chunks 1-3 over two requests; session 2, live until
+/// after session 1 ends, touches chunk 1 too.
+fn two_sessions() -> Vec<kvtrace::Request> {
+    vec![
+        session_request(1, 1, &[1, 2]),
+        session_request(2, 2, &[1, 7]),
+        session_request(3, 1, &[1, 2, 3]),
+        session_request(4, 2, &[1, 7, 8]),
+    ]
+}
+
+/// `del_dead = "session-end"`: when session 1's last request has stored, the
+/// chunks it touched that no live session has are DELed (2 and 3). Chunk 1,
+/// which live session 2 touched, is kept until session 2 ends. Each DEL comes
+/// after the SETs of the request that ended the session.
+#[test]
+fn kv_replay_del_dead_session_end_deletes_the_sessions_unshared_chunks() {
+    common::kv::isolated(
+        "kv_replay_del_dead_session_end_deletes_the_sessions_unshared_chunks",
+        || {
+            let server = Server::default();
+            let rows = replay(&server, &two_sessions(), r#"del_dead = "session-end""#);
+            assert_eq!(rows.len(), 4, "{rows:?}");
+            assert_eq!(
+                server.ops("DEL"),
+                [2, 3, 1, 7, 8].map(|c| key(c, 0)).to_vec()
+            );
+            // Session 1 ends after request 3's SET of chunk 3; chunk 1 is
+            // deleted only after session 2's last SET.
+            assert!(log_pos(&server, "DEL", 2) > log_pos(&server, "SET", 3));
+            assert!(log_pos(&server, "DEL", 1) > log_pos(&server, "SET", 8));
+            // Request 4 found chunk 1, which session 1's end left in place.
+            let r4 = rows.iter().find(|r| r.req_id == 4).unwrap();
+            assert_eq!(r4.lookup_hit_chunks, 2, "{r4:?}");
+            assert_eq!(metrics::KV_DELS.value(), 5);
+            assert_eq!(metrics::KV_DELS_REMOVED.value(), 5);
+            assert_eq!(metrics::KV_DELS_DIVERGENCE.value(), 0);
+            assert_eq!(metrics::KV_DEL_ERRORS.value(), 0);
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+            assert_eq!(server.value_len(&key(1, 0)), None);
+        },
+    );
+}
+
+/// `del_dead = "session-end+divergence"`: request 3 does not extend session
+/// 1's previous request, so after its lookup and before its SETs the chunks
+/// of request 1 past the shared prefix are DELed, except chunk 3, which live
+/// session 2 touched.
+#[test]
+fn kv_replay_del_dead_divergence_deletes_the_previous_suffix_before_the_sets() {
+    common::kv::isolated(
+        "kv_replay_del_dead_divergence_deletes_the_previous_suffix_before_the_sets",
+        || {
+            let server = Server::default();
+            let trace = [
+                session_request(1, 1, &[1, 2, 3, 4]),
+                session_request(2, 2, &[1, 2, 3, 9]),
+                session_request(3, 1, &[1, 2, 5, 6]),
+                session_request(4, 1, &[1, 2, 5, 6, 7]),
+                session_request(5, 2, &[1, 2, 3, 9]),
+            ];
+            let rows = replay(&server, &trace, r#"del_dead = "session-end+divergence""#);
+            assert_eq!(rows.len(), 5, "{rows:?}");
+            // Divergence: 4. Session 1's end: 4 (again), 5, 6, 7; chunks 1-3
+            // are held by session 2. Session 2's end: 1, 2, 3, 9.
+            assert_eq!(
+                server.ops("DEL"),
+                [4, 4, 5, 6, 7, 1, 2, 3, 9].map(|c| key(c, 0)).to_vec()
+            );
+            let del = log_pos(&server, "DEL", 4);
+            assert!(del > log_pos(&server, "EXISTS", 6), "DEL before the lookup");
+            assert!(del < log_pos(&server, "SET", 5), "DEL after the SETs");
+            assert_eq!(metrics::KV_DELS_DIVERGENCE.value(), 1);
+            assert_eq!(metrics::KV_DELS.value(), 9);
+            // The second DEL of chunk 4 finds nothing.
+            assert_eq!(metrics::KV_DELS_REMOVED.value(), 8);
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+        },
+    );
+}
+
+/// `del_dead = "off"`, and the key left unset: no DEL is sent, and the
+/// server receives the same commands either way.
+#[test]
+fn kv_replay_del_dead_off_sends_no_del() {
+    let Some(out) = common::kv::isolated_arms(
+        "kv_replay_del_dead_off_sends_no_del",
+        &["unset", "off"],
+        |arm| {
+            let server = Server::default();
+            let toml = if arm == "off" {
+                r#"del_dead = "off""#
+            } else {
+                ""
+            };
+            let rows = replay(&server, &two_sessions(), toml);
+            assert_eq!(rows.len(), 4, "{rows:?}");
+            assert!(server.ops("DEL").is_empty());
+            assert_eq!(metrics::KV_DELS.value(), 0);
+            let ops: Vec<String> = server
+                .log()
+                .iter()
+                .map(|o| format!("{} {}", o.cmd, String::from_utf8_lossy(&o.key)))
+                .collect();
+            println!("OPS {ops:?} TX {}", metrics::BYTES_TX.value());
+        },
+    ) else {
+        return;
+    };
+    let ops = |s: &str| {
+        s.lines()
+            .find(|l| l.starts_with("OPS "))
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(ops(&out[0]), ops(&out[1]));
+}
+
+/// With `store_connections` or `client = "vllm"`, a request's SETs are
+/// queued and its session-end DEL goes on the connection that sent the last
+/// SET, after that SET's reply. The SET is held 300 ms.
+#[test]
+fn kv_replay_del_dead_session_end_follows_queued_stores() {
+    common::kv::isolated_arms(
+        "kv_replay_del_dead_session_end_follows_queued_stores",
+        &["store_connections", "vllm"],
+        |arm| {
+            let hold = Duration::from_millis(300);
+            let server = Server::with_hooks(Hooks {
+                delay_set: Some((key(2, 0), hold)),
+                ..Default::default()
+            });
+            let client = if arm == "vllm" {
+                "client = \"vllm\"\n"
+            } else {
+                ""
+            };
+            let rows = replay_on(
+                &server,
+                &[session_request(1, 1, &[1, 2])],
+                &format!("{client}store_connections = 1\ndel_dead = \"session-end\""),
+                2,
+            );
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(server.ops("DEL"), [key(1, 0), key(2, 0)]);
+            let set = first_op(&server, "SET", 2);
+            let del = first_op(&server, "DEL", 1);
+            assert_eq!(
+                del.conn, set.conn,
+                "{arm}: DEL not on the storing connection"
+            );
+            assert!(
+                del.at.saturating_duration_since(set.at) >= hold,
+                "{arm}: DEL before the SET was answered"
+            );
+            assert_eq!(server.value_len(&key(2, 0)), None);
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+        },
+    );
+}
+
+/// What config load refuses with `del_dead` on: `[resp] module = "largeobj"`
+/// and `protocol = "dma"`, whose stores a plain DEL is not known to remove;
+/// and at trace load a request without a session id, and a version 2 trace.
+#[test]
+fn kv_replay_del_dead_refuses_what_it_cannot_follow() {
+    common::kv::isolated("kv_replay_del_dead_refuses_what_it_cannot_follow", || {
+        let config = |extra: &str| {
+            let path = temp_path("del-dead.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[target]\nendpoints = [\"127.0.0.1:1\"]\n{extra}\n\
+                     [workload.kv_replay]\ntrace = \"t\"\nkv_bytes_per_token = 4\n\
+                     del_dead = \"session-end\"\n"
+                ),
+            )
+            .unwrap();
+            let c = cachecannon::config::Config::load(&path);
+            std::fs::remove_file(&path).unwrap();
+            c.map(|_| ()).map_err(|e| e.to_string())
+        };
+        config("").unwrap();
+        let err = config("[resp]\nmodule = \"largeobj\"").unwrap_err();
+        assert!(
+            err.contains("del_dead cannot be combined with [resp] module = \"largeobj\""),
+            "{err}"
+        );
+
+        let server = Server::default();
+        // Request 2 has no session id.
+        let trace = write_trace(&[
+            session_request(1, 1, &[1]),
+            request(2, 1, &[2], CHUNK_TOKENS),
+        ]);
+        let (result, rows) = replay_file(&server, trace, r#"del_dead = "session-end""#, 1, "resp");
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("del_dead needs a session_id on every request; request 2 (req_id 2)"),
+            "{err}"
+        );
+        assert!(rows.is_empty());
+
+        let trace = common::kv::write_filtered_trace(&[session_request(1, 1, &[1])], tiers(0, 0));
+        let (result, _) = replay_file(&server, trace, r#"del_dead = "session-end""#, 1, "resp");
+        let err = result.unwrap_err();
+        assert!(err.contains("del_dead needs a version 1 trace"), "{err}");
+    });
 }

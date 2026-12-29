@@ -126,7 +126,8 @@ plain `SET`, which replaces the module's keys with strings, and later
 accepted: its GETs and SETs use the module's commands under both `client`
 settings, and its lookups send `EXISTS`. With this module every SET is sent in
 the three-argument form `BLOB.TCP_SET key value`, which has no TTL, so config
-load refuses `[workload.kv_replay] idle_ttl`.
+load refuses `[workload.kv_replay] idle_ttl`. It also refuses `[workload.kv_replay]
+del_dead`: whether a plain `DEL` removes the module's objects is unchecked.
 
 ### Connection Settings
 
@@ -425,6 +426,22 @@ client = "lmcache"
 # "largeobj", and protocol = "dma". Unset (the default) sends plain SET and
 # no EXPIRE.
 # idle_ttl = "300s"
+
+# DEL the chunks of a session no live session needs. A session is live from
+# its first to its last request in the trace (trace order); every request
+# must carry a session_id, and the trace must be version 1.
+# "off"                    - no DEL (default)
+# "session-end"            - once a session's last request has been claimed
+#                            and all its requests' SETs are answered, DEL
+#                            every object of the chunks it touched that no
+#                            live session has touched
+# "session-end+divergence" - also, at a request whose chunks do not extend
+#                            every chunk of its session's previous request,
+#                            DEL that request's chunks past the prefix the
+#                            two share that no other live session has
+#                            touched, after the lookup and before the SETs
+# Config load refuses [resp] module = "largeobj" and protocol = "dma".
+# del_dead = "off"
 ```
 
 The object id is kvtrace's `chunk << 16 | slot << 12 | rank`, with slot 0.
@@ -441,7 +458,9 @@ being sent. `connection.pipeline_depth` bounds the GETs or SETs one trace
 request has in flight, or with `store_connections` the SETs one store
 connection has in flight; with `client = "vllm"` it does not apply, as each
 load- and store-priority connection has one GET or SET in flight.
-`connection.request_timeout` applies to every EXISTS, GET, SET and EXPIRE.
+`connection.request_timeout` applies to every EXISTS, GET, SET, EXPIRE and
+DEL. With `del_dead`, a request's DELs are pipelined with at most
+`connection.pipeline_depth` in flight, on any kind of connection.
 `[resp] module = "largeobj"` sends `BLOB.TCP_GET` and `BLOB.TCP_SET` in place
 of `GET` and `SET` on every connection (including `store_connections` and
 `load_connections`). Lookups send `EXISTS`.
@@ -508,8 +527,10 @@ with connections but no store connection or no other connection;
 connections but no load- or store-priority connection or no lookup
 connection; `store_queue` without `store_connections` or `client = "vllm"`,
 or at 0; `rate_limit`; `[workload.saturation_search]`; `prefill`;
-`backfill_on_miss`; `read_values`; and `[workload.append]`. Rejected
-when the run starts: an empty trace, a trace file kvtrace cannot open, a
+`backfill_on_miss`; `read_values`; `[workload.append]`; and `del_dead` with
+`[resp] module = "largeobj"` or `protocol = "dma"`. Rejected
+when the run starts: an empty trace, a trace file kvtrace cannot open, with
+`del_dead` on a version 2 trace or a request without a `session_id`, a
 model with recurrent state (a hybrid linear-attention model), under
 `protocol = "dma"` a `[dma] buffer_capacity` below the largest object, a
 version 2 trace whose geometry recorded under `kvtrace.tiers.geometry.*`
@@ -561,6 +582,7 @@ The JSON `result` line gains a `kv_replay` object:
 | `load_connections` | As configured; 0 unless `client = "vllm"` |
 | `stores_dropped` | With queued stores only (`store_connections`, or `client = "vllm"`): stores dropped whole at a full `store_queue` |
 | `store_queue` | With queued stores only, per request with SETs: the store queued to its first SET sent |
+| `del_dead` | With `del_dead` on only: an object with `mode` (as configured), `dels` (DELs sent, one per object, at session end and at a divergence), `dels_divergence` (those at a divergence), `dels_removed` (objects the DELs removed: the sum of their integer replies), `del_errors` (DELs answered with an error or a reply that is not an integer; they do not fail the request) and `dels_skipped` (session-end DELs not sent because the request that ended the session failed) |
 
 The distributions are objects with `count` (requests sampled) and
 `p50_us` through `max_us`, like `get` and `set`. A request is attributed to the
@@ -573,7 +595,11 @@ The EXISTS, GETs and SETs are also counted in `requests`, `responses`,
 `misses`. EXISTS have no per-operation latency: the lookup is sent as one
 pipeline whose replies arrive together. With `idle_ttl`, the EXPIRE are
 counted in `requests`, `responses`, `bytes_tx` and `bytes_rx` and not in
-`exists`, and like the EXISTS have no per-operation latency.
+`exists`, and like the EXISTS have no per-operation latency. With
+`del_dead`, the DELs are counted in `requests`, `responses`, `bytes_tx`,
+`bytes_rx` and the delete count and latency. A DEL sent at a session's end
+is sent before its request is counted finished, so its time is in no
+request's distributions.
 
 The clean and verbose formats print the request and token totals,
 `full_hits`, `misses_at_chunk_0`, `get_nil` and the distributions; `exists`,
@@ -942,7 +968,7 @@ Single-line summary only:
 Supported commands:
 - `GET key` — Retrieve value
 - `SET key value` — Store value
-- `DEL key` — Delete, for a nonzero `delete` ratio or a `[workload.trace_replay]` DELETE row
+- `DEL key` — Delete, for a nonzero `delete` ratio, a `[workload.trace_replay]` DELETE row, or `[workload.kv_replay]` with `del_dead`
 - `EXISTS key` — `[workload.kv_replay]` lookup
 - `SET key value EX ttl` and `EXPIRE key ttl` — `[workload.kv_replay]` with `idle_ttl`
 - `PING` — Connection health check
@@ -1094,6 +1120,11 @@ Each snapshot contains the full set of metrics. The file uses the metriken expos
 | `kv_lookups`, `kv_loads`, `kv_stores` | KV replay: requests with a lookup, GETs, SETs (sample counts of the time histograms) |
 | `kv_loads_with_cached_tokens` | KV replay: requests with GETs that ended with cached tokens (sample count of `kv_load_time_per_1k_tokens`) |
 | `kv_stores_dropped` | KV replay with queued stores (`store_connections`, or `client = "vllm"`): stores dropped whole at a full `store_queue` |
+| `kv_dels` | KV replay with `del_dead`: DELs sent, one per object, at session end and at a divergence |
+| `kv_dels_divergence` | KV replay with `del_dead = "session-end+divergence"`: DELs sent at a divergence (included in `kv_dels`) |
+| `kv_dels_removed` | KV replay with `del_dead`: objects the DELs removed (the sum of their integer replies) |
+| `kv_del_errors` | KV replay with `del_dead`: DELs answered with an error or a reply that is not an integer |
+| `kv_dels_skipped` | KV replay with `del_dead`: session-end DELs not sent because the request that ended the session failed, one per object |
 | `kv_trace_read_waits` | KV replay: dispatcher polls (one per worker per millisecond) that found a connection idle and the trace reader behind, over the whole run including warmup. Non-zero means the generator delayed requests; the run logs a warning |
 
 **Gauges** (point-in-time values):
