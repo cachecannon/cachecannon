@@ -298,21 +298,22 @@ fn kv_replay_get_nil_ends_the_cached_prefix() {
 fn kv_replay_open_loop_follows_the_trace_clock() {
     common::kv::isolated("kv_replay_open_loop_follows_the_trace_clock", || {
         let ct = CHUNK_TOKENS;
-        // The first request's SET is answered after 300 ms, so it is still in
+        // The first request's SET is answered after 800 ms, so it is still in
         // flight when the second request is due.
         let server = Server::with_hooks(Hooks {
-            delay_set: Some((key(1, 0), Duration::from_millis(300))),
+            delay_set: Some((key(1, 0), Duration::from_millis(800))),
             ..Default::default()
         });
-        // Trace times 0, 600 and 1200 ms at speedup 3: due at 0, 200 and 400 ms.
+        // Trace times 0, 1800 and 3600 ms at speedup 3: due at 0, 600 and
+        // 1200 ms. The request timeout is raised above the 800 ms SET.
         let rows = replay_on(
             &server,
             &[
                 request(1, 0, &[1], ct),
-                request(2, 600, &[2], ct),
-                request(3, 1200, &[3], ct),
+                request(2, 1800, &[2], ct),
+                request(3, 3600, &[3], ct),
             ],
-            "speedup = 3",
+            "connection.request_timeout = \"5s\"\nspeedup = 3",
             2,
         );
         assert_eq!(rows.len(), 3, "{rows:?}");
@@ -325,14 +326,21 @@ fn kv_replay_open_loop_follows_the_trace_clock() {
             );
         }
 
-        // Request n starts at its due time plus its recorded lag, and the
-        // server sees its lookup a short time after that. The lag check above
-        // accepts a start up to 50 ms late, so the gap between two lookups is
-        // 200 ms plus the difference of the two lags, not 200 ms flat. The
-        // remaining slack covers the lookup's own latency. It is well under
-        // 200 ms, so back-to-back requests (gap near 0), a request that
-        // waits for the slow SET (gap of 300 ms or more) and an ignored
-        // `speedup` (gap of 600 ms) all fall outside it.
+        // The lag is how late a request started after its due time, and the
+        // check above accepts up to 50 ms. The slack is the time from a
+        // request's start to the server reading its lookup, which a loaded
+        // host can stretch; an earlier lookup that is late narrows the gap,
+        // so there is more room below than above. The gap between two
+        // lookups is accepted from 510 ms + d to 680 ms + d, where d is the
+        // later request's lag minus the earlier one's (between -50 and +50
+        // ms). Each gap check below rejects every regression below at every
+        // accepted lag, and the lag check rejects the one it can see:
+        // - back to back (gap near 0), `speedup` applied as 4 (450 ms), 2
+        //   (900 ms) or ignored (1800 ms): the gap check;
+        // - a wait for the 800 ms SET after the lag is computed (gap of 800
+        //   ms or more): the gap check;
+        // - a wait for the SET before the request starts (about 200 ms
+        //   late): the lag check, since the wait is recorded as lag.
         let log = server.log();
         let lookup_at = |chunk: u64| {
             log.iter()
@@ -344,21 +352,16 @@ fn kv_replay_open_loop_follows_the_trace_clock() {
             let r = rows.iter().find(|r| r.req_id == id).unwrap();
             Duration::from_nanos(r.lag_ns.unwrap())
         };
-        // A lookup can also be late for reasons the lag does not see (the
-        // first one follows the connection set-up, and a loaded host stalls
-        // a thread for tens of milliseconds), which narrows the gap when it
-        // is the earlier lookup that is late. The bounds leave 90 ms below
-        // and 80 ms above, so a gap of 100 ms or 300 ms is still rejected.
         let (slack_lo, slack_hi) = (Duration::from_millis(90), Duration::from_millis(80));
         for (a, b) in [(1, 2), (2, 3)] {
             let gap = lookup_at(b).duration_since(lookup_at(a));
-            let expected = (Duration::from_millis(200) + lag_of(b)).saturating_sub(lag_of(a));
+            let expected = (Duration::from_millis(600) + lag_of(b)).saturating_sub(lag_of(a));
             let lo = expected.saturating_sub(slack_lo);
             let hi = expected + slack_hi;
             assert!(
                 gap >= lo && gap <= hi,
                 "lookups of requests {a} and {b} were {gap:?} apart, expected \
-                 {lo:?} to {hi:?} (200 ms plus lag difference, lags {:?} and {:?})",
+                 {lo:?} to {hi:?} (600 ms plus lag difference, lags {:?} and {:?})",
                 lag_of(a),
                 lag_of(b)
             );
