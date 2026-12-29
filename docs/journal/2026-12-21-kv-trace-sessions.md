@@ -300,7 +300,8 @@ past the shared prefix. Sessions ending within 15 minutes of the week's end
 
 - With exact LRU both arms lose hits at every capacity on both weeks (−0.006 to
   −0.885 pp), because deleted chunks are read again: at 1%, 21% and 25% of those
-  deleted at session end, and on 2026-06-28 40% of those deleted at a mutation.
+  the session-end arm deletes, and on 2026-06-28 40% of those deleted at a
+  mutation.
 - With sampled eviction, session end and mutation together gain +4.49 pp at 1%
   of week 2026-06-07 (20 seeds; +6.17 pp with keys sampled by bucket); session
   end alone gains +0.87 pp (+1.62 by bucket). On 2026-06-28 neither arm reaches

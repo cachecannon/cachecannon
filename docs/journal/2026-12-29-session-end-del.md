@@ -86,7 +86,7 @@ eviction gains +1.124 and +1.277 pp on 06-28 (0.25%, 0.5%) and +0.072 and
 - Under exact LRU a dead chunk is already on its way out, so freeing it early
   gains little: the oracle gets at most +0.33 pp at ≥ 1%. Meanwhile many deleted
   chunks are read again. At 1% that is 21% (06-07) and 25% (06-28) of
-  session-end deletions, and 40% of mutation deletions on 06-28; with no
+  arm 2's session-end deletions, and 40% of mutation deletions on 06-28; with no
   capacity limit it is 16%, 16% and 39%. On 06-28, 96% of the re-read mutation
   deletions are read by the same session: FreeInference's `mutation` often does
   not invalidate permanently.
@@ -107,7 +107,8 @@ read again.
 `docs/journal/assets/2026-12-29-session-end-del/`:
 
 - `prep.py`, `del-sim.rs`, `analyze.py`, `report.py`;
-- `results/`: the CSVs, `report.md` (every table) and the control output.
+- `results/`: the CSVs, `report.md` (every table except the speedup sweep, which
+  is in `speedup-*.csv`) and the control output.
 
 With `$A` that directory in a checkout and `$J` an empty scratch directory:
 
@@ -134,6 +135,9 @@ BUCKET_SAMPLES=1 MODELS=sampled MIN_PCT=1 $J/del-sim matrix B1.csv $E7 $E8
 for s in 10 30 100 300; do
   SPEEDUP=$s MODELS=sampled MIN_PCT=1 $J/del-sim matrix speedup-$s.csv $E7
 done
+$J/del-sim matrix D1.csv $E7:diag $E8:diag
+BUCKET_SAMPLES=1 MODELS=sampled $J/del-sim matrix D1B.csv $E7:diag
+python3 -I $A/report.py R1-w0607.csv R1-w0628.csv B1.csv D1.csv D1B.csv  # report.md
 ```
 
 SHA-256:
