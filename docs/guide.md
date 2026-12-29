@@ -421,8 +421,9 @@ chunks rather than leave them to eviction. `del_dead` replays that:
 - `"session-end+divergence"`: also, when a request does not extend every
   chunk of its session's previous request (a context mutation, a switch, or
   any request whose last chunk changed), `DEL` the previous request's chunks
-  past the prefix the two share that no other live session has touched. A
-  chunk the request itself holds again is left alone.
+  past the prefix the two share that no other live session has touched and
+  no request of the session claimed since holds. A chunk the request itself
+  holds again is left alone.
 
 A session is live from its first request to its last in the trace. Version 1
 kvtrace files carry `session_id` and the chunks, not the step or the
@@ -431,16 +432,16 @@ found by a scan of the trace at load, and a divergence by comparing a
 request's chunks with its session's previous request's. A trace with a
 request that has no `session_id`, and a version 2 trace, are refused. On
 FreeInference week 2026-06-07 the derived divergence is every `mutation` that
-changes a chunk plus 35 of the 50 `switch` requests; in the offline model
-that gains 0.374 pp more over LRU than the mutation rule at 1% of the
-distinct chunks (`docs/journal/2026-12-21-kv-trace-sessions.md`, Decision 2).
+changes a chunk plus 35 of the 50 `switch` requests
+(`docs/journal/2026-12-21-kv-trace-sessions.md`, Decision 2).
 
 **The order.** One tracker, shared by every worker, counts per chunk the live
 sessions that have touched it. A request is entered as it is claimed, under
 one lock with taking it from the trace reader, so the tracker follows trace
 order whatever the connection count or the server's timing, and a run
-deletes the same candidates every time. Each DEL is decided just before it is
-sent, against the counts at that moment.
+deletes the same candidates every time. The chunks of each group of DELs (a
+session's end, or one divergence) are decided once, just before the group's
+first `DEL` is sent, against the tracker at that moment.
 
 **On the server.**
 
@@ -450,25 +451,30 @@ sent, against the counts at that moment.
 - A session ends once its last request has been claimed and every one of its
   claimed requests has finished: SETs answered, or the store dropped at a
   full `store_queue`. Its `DEL` goes on the connection that finished that
-  request (the lookup connection when it stores inline; with
-  `store_connections`, the store connection; with `client = "vllm"`, the
-  connection that answered the last SET), before the request is counted
-  finished. Requests of one session that overlap delay it until the last is
+  request (the lookup connection when it stores inline, has no SETs, or had
+  its store dropped; otherwise, with `store_connections`, the store
+  connection, and with `client = "vllm"`, the connection that answered the
+  last SET), before the request is counted finished. The request's store
+  time ends at its last SET's reply, before the `DEL`. Requests of one session that overlap delay it until the last is
   done.
 - When the previous request is still storing at a divergence (requests of a
   session overlapping, or its store queued), its SETs can reach the server
   after the `DEL`; they then stay. A store dropped at a full queue sent
   nothing for the `DEL` to remove.
-- No `DEL` removes a chunk that a live session has touched by the time it is
-  decided. A request claimed after that can still look the chunk up, on
-  another connection, before the `DEL` reaches the server.
+- No `DEL` removes a chunk that another live session, or a request of the
+  same session claimed after the previous one (at a divergence, the request
+  itself included), has touched by the time it is decided. A request claimed
+  after the decision can find the chunk, or store it, on another connection
+  before the `DEL` arrives; the `DEL` then removes it, and that request's
+  `GET` can come back nil.
 
 DELs are pipelined, at most `connection.pipeline_depth` in flight, under the
 connection's request deadline. A DEL answered with an error counts in
 `kv_del_errors` and `request_errors` and does not fail the request; a send
 failure, a timeout or a closed connection fails the request and drops the
 connection. A request that fails and would have ended its session sends no
-session-end `DEL`; its objects count in `kv_dels_skipped`. Closed loop
+session-end `DEL`; its objects count in `kv_dels_skipped`, as do those of
+a session-end pipeline that fails partway whose `DEL` was not yet sent. Closed loop
 (`speedup = 0`) is accepted: the order is trace order either way, but a
 session's requests then overlap more, and divergence DELs more often precede
 the previous request's SETs. Config load refuses `[resp] module = "largeobj"`

@@ -2926,16 +2926,27 @@ fn kv_replay_version_2_refuses_a_different_recorded_geometry() {
 
 // ── del_dead ─────────────────────────────────────────────────────────────
 
-/// A trace request of `session`.
+/// A trace request of `session`, at `req_id` ms.
 fn session_request(req_id: u64, session: u64, chunks: &[u64]) -> kvtrace::Request {
-    let mut r = request(
-        req_id,
-        req_id as i64,
-        chunks,
-        chunks.len() as u32 * CHUNK_TOKENS + 1,
-    );
+    session_request_at(req_id, session, req_id as i64, chunks)
+}
+
+/// A trace request of `session` at `ms`.
+fn session_request_at(req_id: u64, session: u64, ms: i64, chunks: &[u64]) -> kvtrace::Request {
+    let mut r = request(req_id, ms, chunks, chunks.len() as u32 * CHUNK_TOKENS + 1);
     r.session_id = Some(session);
     r
+}
+
+/// `[workload.kv_replay]` lines for each arm of the tests that run a store
+/// inline, on a store connection, or with `client = "vllm"`.
+fn store_arm(arm: &str) -> &'static str {
+    match arm {
+        "inline" => "",
+        "store_connections" => "store_connections = 1\n",
+        "vllm" => "client = \"vllm\"\nstore_connections = 1\n",
+        other => panic!("arm {other}"),
+    }
 }
 
 /// Position in the server's log of the first `cmd` of `chunk`.
@@ -3155,4 +3166,268 @@ fn kv_replay_del_dead_refuses_what_it_cannot_follow() {
         let err = result.unwrap_err();
         assert!(err.contains("del_dead needs a version 1 trace"), "{err}");
     });
+}
+
+/// With a session-end DEL to send, a request's store time still ends at its
+/// last SET's reply: the DEL, held 1.5 s, is in no store time, whichever
+/// connection stores.
+#[test]
+fn kv_replay_del_dead_store_time_leaves_out_the_session_end_del() {
+    common::kv::isolated_arms(
+        "kv_replay_del_dead_store_time_leaves_out_the_session_end_del",
+        &["inline", "store_connections", "vllm"],
+        |arm| {
+            let hold = Duration::from_millis(1500);
+            let server = Server::with_hooks(Hooks {
+                delay_del: Some((key(1, 0), hold)),
+                ..Default::default()
+            });
+            let rows = replay_on(
+                &server,
+                &[session_request(1, 1, &[1, 2])],
+                &format!(
+                    "{}connection.request_timeout = \"30s\"\ndel_dead = \"session-end\"",
+                    store_arm(arm)
+                ),
+                2,
+            );
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].sets, 2, "{arm}: {rows:?}");
+            assert!(
+                rows[0].store_ns < hold.as_nanos() as u64,
+                "{arm}: store_ns {} includes the DEL",
+                rows[0].store_ns
+            );
+            assert_eq!(server.ops("DEL"), [key(1, 0), key(2, 0)]);
+        },
+    );
+}
+
+/// A divergence DEL leaves the chunks that a request of the same session
+/// claimed after the previous one holds. Request 2 diverges from request 1;
+/// its GET of chunk 1 is held 1.5 s, and meanwhile request 3, on the other
+/// connection, finds all of request 1's chunks again. Request 2's DEL then
+/// removes neither 2 nor 3, and request 4 finds all three.
+#[test]
+fn kv_replay_del_dead_divergence_keeps_what_a_later_request_of_the_session_holds() {
+    common::kv::isolated(
+        "kv_replay_del_dead_divergence_keeps_what_a_later_request_of_the_session_holds",
+        || {
+            let server = Server::with_hooks(Hooks {
+                delay_get: Some((key(1, 0), Duration::from_millis(1500))),
+                ..Default::default()
+            });
+            let trace = [
+                session_request_at(1, 1, 0, &[1, 2, 3]),
+                session_request_at(2, 1, 500, &[1, 8]),
+                session_request_at(3, 1, 1000, &[1, 2, 3]),
+                session_request_at(4, 1, 3000, &[1, 2, 3, 4]),
+            ];
+            let rows = replay_on(
+                &server,
+                &trace,
+                "speedup = 1\nconnection.request_timeout = \"30s\"\n\
+                 del_dead = \"session-end+divergence\"",
+                2,
+            );
+            assert_eq!(rows.len(), 4, "{rows:?}");
+            let row = |id: u64| rows.iter().find(|r| r.req_id == id).unwrap();
+            assert_eq!(row(3).lookup_hit_chunks, 3, "{rows:?}");
+            assert_eq!(row(4).lookup_hit_chunks, 3, "{rows:?}");
+            // Request 3 diverges from request 2 too, and DELs chunk 8, which
+            // no later request holds (request 2 had not stored it yet). The
+            // rest are the session's end, in the order it touched them.
+            assert_eq!(metrics::KV_DELS_DIVERGENCE.value(), 1);
+            assert_eq!(
+                server.ops("DEL"),
+                [8, 1, 2, 3, 8, 4].map(|c| key(c, 0)).to_vec()
+            );
+        },
+    );
+}
+
+/// A divergence DEL is sent with `client = "vllm"` too, before the SETs are
+/// queued, and leaves out the previous request's chunks the request holds:
+/// request 2 ([1, 9, 3]) DELs chunk 2 of request 1 ([1, 2, 3]), not 3.
+#[test]
+fn kv_replay_del_dead_divergence_leaves_the_requests_own_chunks() {
+    common::kv::isolated_arms(
+        "kv_replay_del_dead_divergence_leaves_the_requests_own_chunks",
+        &["inline", "vllm"],
+        |arm| {
+            let server = Server::default();
+            let trace = [
+                session_request(1, 1, &[1, 2, 3]),
+                session_request(2, 1, &[1, 9, 3]),
+            ];
+            let rows = replay_on(
+                &server,
+                &trace,
+                &format!(
+                    "{}del_dead = \"session-end+divergence\"",
+                    store_arm(arm)
+                ),
+                2,
+            );
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert_eq!(
+                server.ops("DEL"),
+                [2, 1, 2, 3, 9].map(|c| key(c, 0)).to_vec(),
+                "{arm}"
+            );
+            assert_eq!(metrics::KV_DELS_DIVERGENCE.value(), 1, "{arm}");
+            assert!(log_pos(&server, "DEL", 2) < log_pos(&server, "SET", 9), "{arm}");
+        },
+    );
+}
+
+/// A DEL answered with an error is counted and does not fail the request.
+#[test]
+fn kv_replay_del_dead_error_reply_does_not_fail_the_request() {
+    common::kv::isolated("kv_replay_del_dead_error_reply_does_not_fail_the_request", || {
+        let server = Server::with_hooks(Hooks {
+            error_on_del: Some(key(1, 0)),
+            ..Default::default()
+        });
+        let rows = replay(
+            &server,
+            &[session_request(1, 1, &[1, 2])],
+            r#"del_dead = "session-end""#,
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(metrics::KV_DELS.value(), 2);
+        assert_eq!(metrics::KV_DELS_REMOVED.value(), 1);
+        assert_eq!(metrics::KV_DEL_ERRORS.value(), 1);
+        assert_eq!(metrics::REQUEST_ERRORS.value(), 1);
+        assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+        assert_eq!(server.value_len(&key(1, 0)), Some(4 * CHUNK_TOKENS as usize));
+    });
+}
+
+/// A session-end DEL pipeline whose connection closes at its first DEL fails
+/// the request, which is counted once, on whichever connection it was sent.
+/// At most `pipeline_depth` (2) of its 4 DELs are in flight: 2 were sent and
+/// the 2 never sent are counted in `kv_dels_skipped`.
+#[test]
+fn kv_replay_del_dead_failed_session_end_del_fails_the_request() {
+    common::kv::isolated_arms(
+        "kv_replay_del_dead_failed_session_end_del_fails_the_request",
+        &["inline", "store_connections", "vllm"],
+        |arm| {
+            let server = Server::with_hooks(Hooks {
+                close_on_del: Some(key(1, 0)),
+                ..Default::default()
+            });
+            let rows = replay_on(
+                &server,
+                &[session_request(1, 1, &[1, 2, 3, 4])],
+                &format!(
+                    "{}connection.pipeline_depth = 2\ndel_dead = \"session-end\"",
+                    store_arm(arm)
+                ),
+                2,
+            );
+            assert!(rows.is_empty(), "{arm}: {rows:?}");
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 1, "{arm}");
+            assert_eq!(metrics::KV_REQUESTS.value(), 0, "{arm}");
+            assert_eq!(metrics::KV_DELS.value(), 2, "{arm}");
+            assert_eq!(metrics::KV_DELS_SKIPPED.value(), 2, "{arm}");
+        },
+    );
+}
+
+/// A failed request still counts toward its session's end. In `early`
+/// request 1, session 1's first, fails at its SET of chunk 2: session 1 ends
+/// with request 3 and DELs chunks 2 and 3 (session 2 holds 1). In `last`
+/// request 3, the session's last, fails at its SET of chunk 3: it sends no
+/// DEL, and its 2 objects are counted in `kv_dels_skipped`; session 2's end
+/// DELs chunk 1 all the same.
+#[test]
+fn kv_replay_del_dead_a_failed_request_releases_its_session() {
+    common::kv::isolated_arms(
+        "kv_replay_del_dead_a_failed_request_releases_its_session",
+        &["early", "last", "early-store_connections", "early-vllm"],
+        |arm| {
+            let (when, store) = arm.split_once('-').unwrap_or((arm, "inline"));
+            let bad = if when == "last" { 3 } else { 2 };
+            let server = Server::with_hooks(Hooks {
+                close_on_set: Some(key(bad, 0)),
+                ..Default::default()
+            });
+            let trace = [
+                session_request_at(1, 1, 0, &[1, 2]),
+                session_request_at(2, 2, 500, &[1, 7]),
+                session_request_at(3, 1, 1000, &[1, 2, 3]),
+                session_request_at(4, 2, 1500, &[1, 7, 8]),
+            ];
+            let rows = replay_on(
+                &server,
+                &trace,
+                &format!(
+                    "{}speedup = 1\ndel_dead = \"session-end\"",
+                    store_arm(store)
+                ),
+                2,
+            );
+            assert_eq!(rows.len(), 3, "{arm}: {rows:?}");
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 1, "{arm}");
+            let (dels, skipped): (&[u64], u64) = if when == "last" {
+                (&[1, 7, 8], 2)
+            } else {
+                (&[2, 3, 1, 7, 8], 0)
+            };
+            assert_eq!(
+                server.ops("DEL"),
+                dels.iter().map(|&c| key(c, 0)).collect::<Vec<_>>(),
+                "{arm}"
+            );
+            assert_eq!(metrics::KV_DELS_SKIPPED.value(), skipped, "{arm}");
+        },
+    );
+}
+
+/// A store dropped at a full `store_queue` still ends its session, and the
+/// session-end DEL goes on the lookup connection. Request 1's SET is held
+/// 1.5 s, request 2's store waits in the queue, and request 3's is dropped.
+#[test]
+fn kv_replay_del_dead_a_dropped_store_ends_its_session() {
+    common::kv::isolated_arms(
+        "kv_replay_del_dead_a_dropped_store_ends_its_session",
+        &["store_connections", "vllm"],
+        |arm| {
+            let server = Server::with_hooks(Hooks {
+                delay_set: Some((key(1, 0), Duration::from_millis(1500))),
+                ..Default::default()
+            });
+            let trace = [
+                session_request_at(1, 1, 0, &[1]),
+                session_request_at(2, 2, 300, &[2]),
+                session_request_at(3, 3, 600, &[3]),
+            ];
+            let rows = replay_on(
+                &server,
+                &trace,
+                &format!(
+                    "{}store_queue = 1\nspeedup = 1\nconnection.request_timeout = \"30s\"\n\
+                     del_dead = \"session-end\"",
+                    store_arm(arm)
+                ),
+                3,
+            );
+            assert_eq!(rows.len(), 3, "{arm}: {rows:?}");
+            let r3 = rows.iter().find(|r| r.req_id == 3).unwrap();
+            assert!(r3.store_dropped, "{arm}: {rows:?}");
+            assert_eq!(metrics::KV_STORES_DROPPED.value(), 1, "{arm}");
+            let mut dels = server.ops("DEL");
+            dels.sort();
+            let mut want = [1, 2, 3].map(|c| key(c, 0)).to_vec();
+            want.sort();
+            assert_eq!(dels, want, "{arm}");
+            assert_eq!(
+                first_op(&server, "DEL", 3).conn,
+                first_op(&server, "EXISTS", 3).conn,
+                "{arm}: the dropped store's DEL not on its lookup connection"
+            );
+        },
+    );
 }

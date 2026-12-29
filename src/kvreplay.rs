@@ -82,7 +82,8 @@
 //! is claimed; a trace with a request that has no `session_id`, or a version 2
 //! trace (whose requests list only the chunks after their local hit), is
 //! refused. One tracker (`DeadTracker`), shared by every worker, holds each
-//! live session's touched chunks and, per chunk, how many live sessions have
+//! live session's touched chunks, each with the ordinal of the session's last
+//! claimed request that held it, and, per chunk, how many live sessions have
 //! touched it.
 //!
 //! - Order. A request is entered in the tracker as it is claimed, under the
@@ -98,23 +99,29 @@
 //!   chunks, and the chunks then touched by no live session are DELed, every
 //!   object on every storing rank, before the request is counted finished.
 //!   The DEL goes on the connection that finished the request: the one that
-//!   looked up, with `store_connections` the store connection, with `client =
-//!   "vllm"` the one that answered the last SET. Overlapping requests of one
-//!   session therefore delay the DEL until the last of them is done.
+//!   looked up when it stores inline, has no SETs or had its store dropped;
+//!   otherwise, with `store_connections`, the store connection, and with
+//!   `client = "vllm"`, the one that answered the last SET. The request's
+//!   store time ends at that SET's reply, before the DEL. Overlapping
+//!   requests of one session delay the DEL until the last of them is done.
 //! - Divergence (`"session-end+divergence"`). A request whose chunks do not
 //!   extend every chunk of its session's previous request (in trace order)
 //!   diverges. At its claim, the previous request's chunks past the prefix the
-//!   two share, less any the request itself holds, are its candidates. After
-//!   its lookup, load and any EXPIRE, and before its SETs are sent or queued,
-//!   the candidates that no live session but its own has touched by then are
-//!   DELed on its lookup connection. When the previous request is still
+//!   two share are its candidates. After its lookup, load and any EXPIRE, and
+//!   before its SETs are sent or queued, the candidates are DELed on its
+//!   lookup connection, less those that another live session has touched by
+//!   then, or that a request of the session claimed after the previous one
+//!   holds (the request itself included). When the previous request is still
 //!   storing (overlapping requests, or a store queued for `store_connections`
 //!   or `client = "vllm"`), its SETs can reach the server after the DEL and
 //!   stay; a store dropped at a full queue was never sent.
-//! - Neither DEL removes a chunk that a live session has touched by the time
-//!   the DEL is decided, which is just before it is sent. A request claimed
-//!   after that may still look the chunk up, on another connection, before
-//!   the DEL reaches the server, and miss it.
+//! - Neither DEL removes a chunk that another live session, or a request of
+//!   the same session claimed after the previous one, has touched by the time
+//!   the DEL is decided. The chunks of a session's end, or of one divergence,
+//!   are decided once, just before the first of their DELs is sent. A request
+//!   claimed after that can find a chunk, or store it, on another connection
+//!   before the DEL arrives; the DEL then removes it, and that request's GET
+//!   can come back nil.
 //! - DELs are pipelined, at most `connection.pipeline_depth` in flight, and
 //!   share the request's deadline timer. A DEL answered with an error is
 //!   counted (`kv_del_errors`, `request_errors`) and does not fail the
@@ -122,6 +129,8 @@
 //!   drops the connection. A request that fails and would have ended its
 //!   session sends no session-end DEL: its objects are counted in
 //!   `kv_dels_skipped`, and the session's chunks are released all the same.
+//!   A session-end pipeline that fails partway counts there the objects
+//!   whose DEL was not yet sent.
 //!   With `del_dead = "off"` (the default) nothing here runs and the bytes
 //!   sent are unchanged.
 //!
@@ -480,7 +489,7 @@ impl KvReplay {
     fn claim(&self) -> Claim {
         let Some(ref dead) = self.dead else {
             return match self.requests.try_recv() {
-                Ok(req) => Claim::Request(req, Vec::new()),
+                Ok(req) => Claim::Request(req, Divergence::default()),
                 Err(crossbeam_channel::TryRecvError::Empty) => Claim::NotReady,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => Claim::Exhausted,
             };
@@ -611,8 +620,9 @@ struct ReaderState {
 /// docs for why.
 ///
 /// Memory: one entry per session with requests not yet claimed, and the
-/// touched chunks and previous request's chunks of each live session; a
-/// chunk's count is dropped when it reaches 0.
+/// touched chunks (each with the ordinal of the last claimed request that
+/// held it) and previous request's chunks of each live session; a chunk's
+/// count is dropped when it reaches 0.
 struct DeadTracker {
     divergence: bool,
     state: Mutex<DeadState>,
@@ -632,7 +642,11 @@ struct DeadState {
 struct LiveSession {
     /// Chunks the session touched, in the order it first touched them.
     touched: Vec<u64>,
-    seen: HashSet<u64>,
+    /// Each touched chunk, with the ordinal (in [`claims`](Self::claims))
+    /// of the session's last claimed request that held it.
+    last: HashMap<u64, u32>,
+    /// The session's requests claimed so far; the ordinal of the last.
+    claims: u32,
     /// The chunks of its last claimed request.
     prev: Vec<u64>,
     /// Requests claimed and not yet finished or failed.
@@ -676,25 +690,30 @@ impl DeadTracker {
         })
     }
 
-    /// Of `candidates` (a request's divergence candidates), the chunks no
-    /// live session but the request's own has touched by now. Taken when the
-    /// DEL is about to be sent.
-    fn divergence_dels(&self, candidates: &[u64]) -> Vec<u64> {
+    /// Of a request's divergence candidates, the chunks that no live
+    /// session but the request's own has touched by now, and that no request
+    /// of its session claimed after the previous one (the request itself
+    /// included) holds. Taken when the DEL is about to be sent.
+    fn divergence_dels(&self, d: &Divergence) -> Vec<u64> {
         let st = self.state.lock().unwrap();
-        candidates
+        let Some(s) = st.live.get(&d.session) else {
+            return Vec::new();
+        };
+        d.candidates
             .iter()
             .copied()
-            .filter(|k| st.refs.get(k) == Some(&1))
+            .filter(|k| st.refs.get(k) == Some(&1) && s.last.get(k).is_some_and(|&n| n <= d.prev))
             .collect()
     }
 }
 
 impl DeadState {
     /// Enter a claimed request. Returns, with `divergence`, the chunks of
-    /// the session's previous request past the prefix the two share, leaving
-    /// out any the request itself holds, when the request does not extend
-    /// every chunk of the previous one; empty otherwise.
-    fn claimed(&mut self, req: &Request, divergence: bool) -> Vec<u64> {
+    /// the session's previous request past the prefix the two share, when
+    /// the request does not extend every chunk of the previous one; empty
+    /// otherwise. Those the request itself holds are left out when the DEL is
+    /// decided ([`DeadTracker::divergence_dels`]).
+    fn claimed(&mut self, req: &Request, divergence: bool) -> Divergence {
         let session = req
             .session_id
             .expect("del_dead: checked by the scan at load");
@@ -711,7 +730,12 @@ impl DeadState {
         let s = self.live.entry(session).or_default();
         s.outstanding += 1;
         s.ended |= ended;
-        let mut diverge = Vec::new();
+        let mut diverge = Divergence {
+            session,
+            prev: s.claims,
+            candidates: Vec::new(),
+        };
+        s.claims += 1;
         if divergence {
             let shared = s
                 .prev
@@ -719,13 +743,10 @@ impl DeadState {
                 .zip(&req.chunks)
                 .take_while(|(a, b)| a == b)
                 .count();
-            if shared < s.prev.len() {
-                let own: HashSet<u64> = req.chunks.iter().copied().collect();
-                diverge.extend(s.prev[shared..].iter().filter(|k| !own.contains(k)));
-            }
+            diverge.candidates.extend_from_slice(&s.prev[shared..]);
         }
         for &k in &req.chunks {
-            if s.seen.insert(k) {
+            if s.last.insert(k, s.claims).is_none() {
                 s.touched.push(k);
                 *self.refs.entry(k).or_default() += 1;
             }
@@ -761,11 +782,22 @@ impl DeadState {
     }
 }
 
+/// `del_dead = "session-end+divergence"`: a request's candidates for its
+/// divergence DEL, from its claim ([`DeadState::claimed`]).
+#[derive(Default)]
+struct Divergence {
+    session: u64,
+    /// The ordinal of the session's previous claimed request.
+    prev: u32,
+    /// The previous request's chunks past the prefix the two share.
+    candidates: Vec<u64>,
+}
+
 /// The result of [`KvReplay::claim`].
 enum Claim {
     /// A request, and with `del_dead = "session-end+divergence"` the
-    /// candidates for its divergence DEL ([`DeadState::claimed`]).
-    Request(Request, Vec<u64>),
+    /// candidates for its divergence DEL.
+    Request(Request, Divergence),
     /// The reader thread has not read the next request yet.
     NotReady,
     /// Every request has been handed out.
@@ -1004,11 +1036,11 @@ struct KvJob {
     /// anything was sent. Bounded by the worker's connection count.
     dead_handovers: u32,
     /// `del_dead`: candidates for its divergence DEL, from the claim.
-    diverge: Vec<u64>,
+    diverge: Divergence,
 }
 
 impl KvJob {
-    fn new(req: Request, scheduled: Option<Instant>, diverge: Vec<u64>) -> Self {
+    fn new(req: Request, scheduled: Option<Instant>, diverge: Divergence) -> Self {
         Self {
             req,
             scheduled,
@@ -1157,15 +1189,14 @@ impl StoreTasks {
         }
     }
 
-    /// Record one SET's reply. Returns true at the last, when the caller
-    /// sends any session-end DEL and then calls [`complete`](Self::complete).
+    /// Record one SET's reply. At the last, records the store's time, which
+    /// ends here, before any session-end DEL, and returns true: the caller
+    /// then sends that DEL and calls [`complete`](Self::complete).
     fn answered(&self) -> bool {
         self.remaining.set(self.remaining.get() - 1);
-        self.remaining.get() == 0 && !self.failed.get()
-    }
-
-    /// Finish the request once its last SET has been answered.
-    fn complete(&self, kv: &KvReplay, shared: &SharedState) {
+        if self.remaining.get() > 0 || self.failed.get() {
+            return false;
+        }
         let mut o = self.outcome.borrow_mut();
         o.sets = self.s.sets.len();
         o.store_ns = self.queued_at.elapsed().as_nanos() as u64;
@@ -1173,7 +1204,12 @@ impl StoreTasks {
             .first_sent
             .get()
             .map(|at| at.saturating_duration_since(self.queued_at).as_nanos() as u64);
-        finish(kv, shared, &self.req, self.lag_ns, &o);
+        true
+    }
+
+    /// Finish the request once its last SET has been answered.
+    fn complete(&self, kv: &KvReplay, shared: &SharedState) {
+        finish(kv, shared, &self.req, self.lag_ns, &self.outcome.borrow());
     }
 }
 
@@ -2648,7 +2684,7 @@ async fn run_request(
     inflight: &mut InFlight,
     s: &mut Scratch,
     req: &Request,
-    diverge: &[u64],
+    diverge: &Divergence,
     ready_from: Instant,
     store_inline: bool,
 ) -> Result<Outcome, Failure> {
@@ -2705,7 +2741,7 @@ async fn run_request_vllm(
     inflight: &mut InFlight,
     s: &mut Scratch,
     req: &Request,
-    diverge: &[u64],
+    diverge: &Divergence,
     ready_from: Instant,
     dispatch: &KvDispatcher,
     queued: &mut Option<Rc<Scratch>>,
@@ -2829,15 +2865,16 @@ async fn store(
 
 /// `del_dead = "session-end+divergence"`: DEL the objects of the request's
 /// divergence candidates (`diverge`, from its claim) that no live session but
-/// its own has touched by now. Sent after the lookup, the load and any EXPIRE,
+/// its own, and no request of its session claimed after the previous one, has
+/// touched by now ([`DeadTracker::divergence_dels`]). Sent after the lookup, the load and any EXPIRE,
 /// and before the request's SETs are sent or queued.
 async fn divergence_del(
     client: &mut ringline_redis::Client,
     ctx: &KvConn<'_>,
     inflight: &mut InFlight,
-    diverge: &[u64],
+    diverge: &Divergence,
 ) -> Result<(), Failure> {
-    if diverge.is_empty() {
+    if diverge.candidates.is_empty() {
         return Ok(());
     }
     let Some(ref dead) = ctx.kv.dead else {
@@ -2845,6 +2882,23 @@ async fn divergence_del(
     };
     let chunks = dead.divergence_dels(diverge);
     del_chunks(client, ctx.kv, inflight, &chunks, ctx.pipeline_depth, true).await
+}
+
+/// `del_dead`: the objects a DEL of `chunks` removes, each chunk's object on
+/// every storing rank, chunk-major.
+fn del_objects(mapper: &ObjectMapper, chunks: &[u64]) -> Vec<u64> {
+    let ranks = mapper.sharding().ranks;
+    let mut ids = Vec::with_capacity(chunks.len() * ranks as usize);
+    for &chunk in chunks {
+        for rank in 0..ranks {
+            let id = mapper
+                .lookup_ids(chunk, rank)
+                .expect("RequestReader rejects chunk ids >= 2^48")
+                .object;
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 /// `del_dead`: DEL every object of `chunks` (each chunk's object on every
@@ -2862,71 +2916,72 @@ async fn del_chunks(
     depth: usize,
     divergence: bool,
 ) -> Result<(), Failure> {
-    let ranks = kv.mapper.sharding().ranks;
     let mut keys = Vec::new();
-    let mut ends = Vec::with_capacity(chunks.len() * ranks as usize);
-    for &chunk in chunks {
-        for rank in 0..ranks {
-            let id = kv
-                .mapper
-                .lookup_ids(chunk, rank)
-                .expect("RequestReader rejects chunk ids >= 2^48")
-                .object;
-            kv.push_key(&mut keys, id);
-            ends.push(keys.len());
-        }
+    let mut ends = Vec::with_capacity(chunks.len());
+    for id in del_objects(&kv.mapper, chunks) {
+        kv.push_key(&mut keys, id);
+        ends.push(keys.len());
     }
     let key = |i: usize| &keys[if i == 0 { 0 } else { ends[i - 1] }..ends[i]];
     let n = ends.len();
     let depth = depth.max(1);
     let mut next = 0;
-    let mut done = 0;
-    while done < n {
-        let fired_at = Instant::now();
-        let mut fired = 0u64;
-        while next < n && client.pending_count() < depth {
-            let before = client.pending_count();
-            if client.fire_del(key(next), next as u64).is_err() {
-                note_failed_fire(before, client.pending_count(), inflight, true);
-                metrics::REQUESTS_SENT.add(fired);
-                return Err(send_failed(client));
+    let result = async {
+        let mut done = 0;
+        while done < n {
+            let fired_at = Instant::now();
+            let mut fired = 0u64;
+            while next < n && client.pending_count() < depth {
+                let before = client.pending_count();
+                if client.fire_del(key(next), next as u64).is_err() {
+                    note_failed_fire(before, client.pending_count(), inflight, true);
+                    metrics::REQUESTS_SENT.add(fired);
+                    return Err(send_failed(client));
+                }
+                inflight.push(fired_at);
+                next += 1;
+                fired += 1;
             }
-            inflight.push(fired_at);
-            next += 1;
-            fired += 1;
-        }
-        flush(client, inflight, fired)?;
-        metrics::KV_DELS.add(fired);
-        if divergence {
-            metrics::KV_DELS_DIVERGENCE.add(fired);
-        }
-        let op = recv_with_timeout(client.recv(), inflight)
-            .await
-            .map_err(|failed| Failure::Disconnect(failed.close(client)))?
-            .map_err(recv_failed)?;
-        inflight.pop();
-        done += 1;
-        metrics::RESPONSES_RECEIVED.increment();
-        metrics::DELETE_COUNT.increment();
-        match op {
-            ringline_redis::CompletedOp::Del {
-                result: Ok(removed),
-                ..
-            } => metrics::KV_DELS_REMOVED.add(removed),
-            ringline_redis::CompletedOp::Del { result: Err(e), .. } => {
-                tracing::debug!("kv replay: DEL error reply: {e}");
-                metrics::REQUEST_ERRORS.increment();
-                metrics::KV_DEL_ERRORS.increment();
+            flush(client, inflight, fired)?;
+            metrics::KV_DELS.add(fired);
+            if divergence {
+                metrics::KV_DELS_DIVERGENCE.add(fired);
             }
-            // Only DELs are in flight here.
-            _ => {
-                tracing::debug!("kv replay: a DEL was answered as another command");
-                metrics::REQUEST_ERRORS.increment();
-                metrics::KV_DEL_ERRORS.increment();
+            let op = recv_with_timeout(client.recv(), inflight)
+                .await
+                .map_err(|failed| Failure::Disconnect(failed.close(client)))?
+                .map_err(recv_failed)?;
+            inflight.pop();
+            done += 1;
+            metrics::RESPONSES_RECEIVED.increment();
+            metrics::DELETE_COUNT.increment();
+            match op {
+                ringline_redis::CompletedOp::Del {
+                    result: Ok(removed),
+                    ..
+                } => metrics::KV_DELS_REMOVED.add(removed),
+                ringline_redis::CompletedOp::Del { result: Err(e), .. } => {
+                    tracing::debug!("kv replay: DEL error reply: {e}");
+                    metrics::REQUEST_ERRORS.increment();
+                    metrics::KV_DEL_ERRORS.increment();
+                }
+                // Only DELs are in flight here.
+                _ => {
+                    tracing::debug!("kv replay: a DEL was answered as another command");
+                    metrics::REQUEST_ERRORS.increment();
+                    metrics::KV_DEL_ERRORS.increment();
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
+    .await;
+    // A session-end pipeline that failed partway: the objects whose DEL was
+    // never fired are counted as the DELs of a failed request are.
+    if result.is_err() && !divergence {
+        metrics::KV_DELS_SKIPPED.add((n - next) as u64);
+    }
+    result
 }
 
 /// With `idle_ttl`: reset the TTL of the objects `gets` indexes in `s`,
@@ -3275,11 +3330,11 @@ mod tests {
         };
         let claim = |r: &Request| dead.state.lock().unwrap().claimed(r, true);
         let done = |s: u64| dead.state.lock().unwrap().done(s);
-        assert!(claim(&req(1, 1, &[1, 2, 3])).is_empty());
-        assert!(claim(&req(2, 2, &[3])).is_empty());
+        assert!(claim(&req(1, 1, &[1, 2, 3])).candidates.is_empty());
+        assert!(claim(&req(2, 2, &[3])).candidates.is_empty());
         // Session 1's last request diverges after chunk 1; chunk 4 is its own.
         let diverge = claim(&req(3, 1, &[1, 4]));
-        assert_eq!(diverge, [2, 3]);
+        assert_eq!(diverge.candidates, [2, 3]);
         // Chunk 3 is held by live session 2.
         assert_eq!(dead.divergence_dels(&diverge), [2]);
         // Request 3 finishes first: request 1 is still outstanding.
@@ -3288,6 +3343,39 @@ mod tests {
         assert_eq!(done(2), [3]);
         let st = dead.state.lock().unwrap();
         assert!(st.live.is_empty() && st.refs.is_empty() && st.unclaimed.is_empty());
+    }
+
+    /// `del_dead`'s tracker, divergence: a candidate that a request of the
+    /// session claimed after the previous one holds is kept, whether the
+    /// diverging request itself holds it or a later request does.
+    #[test]
+    fn a_divergence_keeps_what_the_sessions_later_requests_hold() {
+        let req = |id: u64, chunks: &[u64]| {
+            let mut r = Request::new(id as i64, id, 0, 1, chunks.to_vec());
+            r.session_id = Some(1);
+            r
+        };
+        let dead = DeadTracker {
+            divergence: true,
+            state: Mutex::new(DeadState {
+                unclaimed: HashMap::from([(1, 4)]),
+                ..Default::default()
+            }),
+        };
+        let claim = |r: &Request| dead.state.lock().unwrap().claimed(r, true);
+        claim(&req(1, &[1, 2, 3, 4]));
+        // Chunk 3 is the request's own.
+        let r2 = claim(&req(2, &[1, 9, 3]));
+        assert_eq!(r2.candidates, [2, 3, 4]);
+        assert_eq!(dead.divergence_dels(&r2), [2, 4]);
+        // Request 3, claimed before request 2's DEL is decided, holds 2.
+        let r3 = claim(&req(3, &[1, 2]));
+        assert_eq!(r3.candidates, [9, 3]);
+        assert_eq!(dead.divergence_dels(&r2), [4]);
+        // Request 4 holds none of 2, 9 and 3.
+        let r4 = claim(&req(4, &[1, 5]));
+        assert_eq!(dead.divergence_dels(&r3), [9, 3]);
+        assert_eq!(dead.divergence_dels(&r4), [2]);
     }
 
     /// `del_dead`'s DELs are fired like the GETs and SETs, at most
@@ -3540,6 +3628,14 @@ mod tests {
         assert!(err.contains("split evenly"), "{err}");
         c.tp = 2;
         assert_eq!(geometry(&c).unwrap().sharding().unwrap().ranks, 2);
+        // `del_dead` DELs a chunk's object on every storing rank. Config load
+        // refuses tp > 1 for now, so a replay cannot show this yet.
+        let mapper = ObjectMapper::new(&geometry(&c).unwrap(), 16).unwrap();
+        let id = |chunk, rank| mapper.lookup_ids(chunk, rank).unwrap().object;
+        assert_eq!(
+            del_objects(&mapper, &[7, 9]),
+            [id(7, 0), id(7, 1), id(9, 0), id(9, 1)]
+        );
         // MLA: one storing rank whatever the TP degree.
         c.tp = 4;
         c.mla = true;

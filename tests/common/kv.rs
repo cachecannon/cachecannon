@@ -146,6 +146,16 @@ pub struct Hooks {
     pub delay_expire: Option<(Vec<u8>, Duration)>,
     /// Answer the first EXPIRE of this key with an error.
     pub error_on_expire: Option<Vec<u8>>,
+    /// Hold the reply to the first DEL of this key this long.
+    pub delay_del: Option<(Vec<u8>, Duration)>,
+    /// Answer the first DEL of this key with an error, leaving the key.
+    pub error_on_del: Option<Vec<u8>>,
+    /// Shut down the connection that sends the first DEL of this key,
+    /// without replying.
+    pub close_on_del: Option<Vec<u8>>,
+    /// Shut down the connection that sends the first SET of this key,
+    /// without replying or storing it.
+    pub close_on_set: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -468,6 +478,12 @@ fn serve(stream: TcpStream, conn: usize, shared: Arc<Shared>) {
                 {
                     b"-ERR BLOB.RDMA_SET lengths differ\r\n".to_vec()
                 }
+                ("SET", false) if st.hooks.close_on_set.as_ref() == Some(&key) => {
+                    st.hooks.close_on_set = None;
+                    drop(st);
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
                 ("SET", false) | ("BLOB.TCP_SET", true) | ("BLOB.RDMA_SET", _) => {
                     if st.hooks.delay_set.as_ref().is_some_and(|(k, _)| *k == key) {
                         delay = st.hooks.delay_set.take().map(|(_, d)| d);
@@ -542,7 +558,20 @@ fn serve(stream: TcpStream, conn: usize, shared: Arc<Shared>) {
                     let found = st.store.contains_key(&key) && !st.hooks.expire_answers_zero;
                     format!(":{}\r\n", u8::from(found)).into_bytes()
                 }
+                ("DEL", _) if st.hooks.close_on_del.as_ref() == Some(&key) => {
+                    st.hooks.close_on_del = None;
+                    drop(st);
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                ("DEL", _) if st.hooks.error_on_del.as_ref() == Some(&key) => {
+                    st.hooks.error_on_del = None;
+                    b"-ERR injected\r\n".to_vec()
+                }
                 ("DEL", _) => {
+                    if st.hooks.delay_del.as_ref().is_some_and(|(k, _)| *k == key) {
+                        delay = st.hooks.delay_del.take().map(|(_, d)| d);
+                    }
                     format!(":{}\r\n", u8::from(st.store.remove(&key).is_some())).into_bytes()
                 }
                 _ => b"+OK\r\n".to_vec(),

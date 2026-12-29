@@ -439,7 +439,9 @@ client = "lmcache"
 #                            every chunk of its session's previous request,
 #                            DEL that request's chunks past the prefix the
 #                            two share that no other live session has
-#                            touched, after the lookup and before the SETs
+#                            touched and no request of the session claimed
+#                            since holds, after the lookup and before the
+#                            SETs
 # Config load refuses [resp] module = "largeobj" and protocol = "dma".
 # del_dead = "off"
 ```
@@ -582,7 +584,7 @@ The JSON `result` line gains a `kv_replay` object:
 | `load_connections` | As configured; 0 unless `client = "vllm"` |
 | `stores_dropped` | With queued stores only (`store_connections`, or `client = "vllm"`): stores dropped whole at a full `store_queue` |
 | `store_queue` | With queued stores only, per request with SETs: the store queued to its first SET sent |
-| `del_dead` | With `del_dead` on only: an object with `mode` (as configured), `dels` (DELs sent, one per object, at session end and at a divergence), `dels_divergence` (those at a divergence), `dels_removed` (objects the DELs removed: the sum of their integer replies), `del_errors` (DELs answered with an error or a reply that is not an integer; they do not fail the request) and `dels_skipped` (session-end DELs not sent because the request that ended the session failed) |
+| `del_dead` | With `del_dead` on only: an object with `mode` (as configured), `dels` (DELs sent, one per object, at session end and at a divergence), `dels_divergence` (those at a divergence), `dels_removed` (objects the DELs removed: the sum of their integer replies), `del_errors` (DELs answered with an error or a reply that is not an integer; they do not fail the request) and `dels_skipped` (session-end DELs not sent: all of them when the request that ended the session failed before its DEL, the rest when its DEL pipeline failed partway) |
 
 The distributions are objects with `count` (requests sampled) and
 `p50_us` through `max_us`, like `get` and `set`. A request is attributed to the
@@ -1124,7 +1126,7 @@ Each snapshot contains the full set of metrics. The file uses the metriken expos
 | `kv_dels_divergence` | KV replay with `del_dead = "session-end+divergence"`: DELs sent at a divergence (included in `kv_dels`) |
 | `kv_dels_removed` | KV replay with `del_dead`: objects the DELs removed (the sum of their integer replies) |
 | `kv_del_errors` | KV replay with `del_dead`: DELs answered with an error or a reply that is not an integer |
-| `kv_dels_skipped` | KV replay with `del_dead`: session-end DELs not sent because the request that ended the session failed, one per object |
+| `kv_dels_skipped` | KV replay with `del_dead`: session-end DELs not sent, one per object: all of them when the request that ended the session failed before its DEL, the rest when its DEL pipeline failed partway |
 | `kv_trace_read_waits` | KV replay: dispatcher polls (one per worker per millisecond) that found a connection idle and the trace reader behind, over the whole run including warmup. Non-zero means the generator delayed requests; the run logs a warning |
 
 **Gauges** (point-in-time values):

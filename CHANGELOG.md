@@ -13,13 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replay sends `DEL` for every object of the chunks the session touched that no live session has
   touched. `"session-end+divergence"`: also, at a request whose chunks do not extend every chunk of
   its session's previous request, `DEL` for that previous request's chunks past the shared prefix
-  that no other live session has touched, after the lookup and before the request's SETs. Live
+  that no other live session has touched and no request of the session claimed since holds, after
+  the lookup and before the request's SETs. A session-end `DEL` is in no request's store time. Live
   sessions and their chunks are tracked in trace order, as requests are claimed; a scan of the trace
   at load finds each session's last request. DELs are pipelined at most `connection.pipeline_depth`
   deep and counted in `kv_dels`, `kv_dels_divergence`, `kv_dels_removed`, `kv_del_errors` and
   `kv_dels_skipped`, which also appear in the `kv_replay` results. The trace must be version 1 with
   a `session_id` on every request; config load refuses `[resp] module = "largeobj"` and
-  `protocol = "dma"`. `"off"` (the default) sends the same commands as before.
+  `protocol = "dma"`. `"off"` (the default) sends the same commands as before. (#337)
 - `[target] tls_key_exchange` restricts and orders the TLS key-exchange groups the client offers,
   for example `["x25519"]`. Since 0.2.0 the client offers `x25519mlkem768` first, and a server that
   supports it can negotiate it where 0.1.x negotiated x25519. The server chooses among the offered

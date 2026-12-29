@@ -339,8 +339,16 @@ switches; no append diverges on this week. Every mutation's step-1 request is
 its session's previous request in trace order. So the derived rule is the
 mutation rule plus those switches.
 
+The rule set before this run was to build the option if the derived arm was
+within 0.5 pp of the mutation arm. With keys sampled uniformly it is
+(+0.374 pp); with keys sampled by bucket it is not (+0.527 pp). The derived
+rule was kept all the same: it deletes everything the mutation rule does,
+plus at those switches, and the difference is a gain, not a loss. The derived
+arm was run on week 2026-06-07 at 1% of the distinct chunks only.
+
 The replay tracks live sessions in trace order, as requests are claimed, and
-decides each DEL just before sending it; `docs/guide.md` ("Deleting dead
+decides each group of DELs (a session's end, or one divergence) just before
+sending the first of them; `docs/guide.md` ("Deleting dead
 chunks") gives the order on the server. It has been tested against the mock
 server in `tests/kv_replay.rs` and, on 58 requests of six sessions of week
 2026-06-07, closed loop on one connection, against Valkey 8.1.1 on loopback
