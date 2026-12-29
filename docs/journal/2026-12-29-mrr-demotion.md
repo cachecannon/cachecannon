@@ -86,7 +86,7 @@ Inputs:
   `cachesim convert -f bailian` to `conv/<name>.parquet`;
 - `release/2026-06-07_2026-06-13/processed/{requests,sessions}.parquet` from the
   Hugging Face dataset harvardMadsys/freeinference_agentic_trace (SHA-256
-  `81c8642e…0ca80c5`, `5025c78d…b6a18e`), in one directory, converted with
+  `81c8642e…9ca80c5`, `5025c78d…b6a18e`), in one directory, converted with
   `cachesim convert -f freeinference` to `conv/fi0607.parquet`.
 
 Create `prep/`, then run `prep.py conv prep` (needs pyarrow and numpy). Copy
@@ -158,7 +158,7 @@ From the policy's rules:
 What demotion adds is hits served at full size, and in these traces that is
 mostly a warm-up effect. At 50% no chunk is ever discarded, and at 25% the first
 discard comes within the last 5 requests of each trace, because 4C is then about
-the whole distinct set. At 10% and below, once discards have started, 98.4-100%
+the whole distinct set. At 10% and below, once discards have started, 98.5-100%
 of hits come from quarter-size copies. For the same reason prediction 3 is close
 to automatic at 50% and 25%, where `lru-4x` is effectively unbounded.
 
