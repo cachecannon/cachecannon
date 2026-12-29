@@ -240,6 +240,20 @@ on the p90 TTLs. With expired objects removed only on lookup or eviction, the
 best combinations from the first grid lose to no TTL at every capacity run.
 This is a model, not a measurement of Valkey.
 
+A third simulation ran one idle TTL for the whole store on FreeInference week
+2026-06-07, with sampled eviction and active expiry at the wall-clock rates each
+`speedup` implies
+([2026-12-29-ttl-sampled-eviction.md](2026-12-29-ttl-sampled-eviction.md)).
+With the store at 1% of distinct chunks, a 15-minute TTL gained +4.89 pp over no
+TTL at `speedup = 1` with uniformly sampled keys, and +6.61 pp with keys sampled
+by hash bucket. It lost at 3% and 50%, and lost at every capacity when expired
+objects were removed only on lookup or eviction. Valkey's LRU clock has 1 s
+resolution in wall time, so the gain changes with `speedup`: only 10 or less
+keeps it within 0.5 pp, and one replay of the week at 10 takes 16.7 hours. No
+server measurement followed. On this evidence one idle TTL may help a store of
+about 1% of the distinct chunks, where sampled eviction loses most against exact
+LRU (67.30% against 72.06%).
+
 So on these traces a per-workload idle TTL does not raise hits meaningfully,
 and no server measurement follows from this result. Limits: prompt expiry,
 one merge alignment and these workload proportions, equal object sizes, and

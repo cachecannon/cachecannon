@@ -3,10 +3,11 @@
 - **Opened:** 2026-12-29
 - **Status:** CLOSED, NO-GO for a server measurement. In an offline model of
   Valkey 8.1.1, a 15-minute idle TTL gains +4.89 pp of chunk hits over sampled
-  eviction alone when the store holds 1% of week 2026-06-07's distinct chunks.
-  The gain depends on wall-clock rates in Valkey, so it holds within 0.5 pp
-  only up to `speedup = 10`. At that speedup one replay takes 16.7 hours. The
-  rule set before the model ran stops above 6 hours. No server was run.
+  eviction alone when the store holds 1% of week 2026-06-07's distinct chunks
+  (+6.61 pp when keys are sampled by hash bucket, as Valkey does). The gain
+  depends on wall-clock rates in Valkey, so it holds within 0.5 pp only up to
+  `speedup = 10`. At that speedup one replay takes 16.7 hours. The rule set
+  before the model ran stops above 6 hours. No server was run.
 
 ## Problem
 
@@ -16,8 +17,8 @@ because the TTL store holds a subset of what LRU holds. It left one case
 open: Valkey samples (`maxmemory-samples` 5 into a 16-entry pool), so it can
 evict a recently used object while an idle one stays. If the server removes
 expired objects promptly, a TTL frees those slots before eviction picks
-wrongly. An earlier model of that kind gained about 5 pp at 1% capacity on
-this week. Nothing had been measured on a server.
+wrongly. An earlier model of that kind, not in this repository, gained about
+5 pp at 1% capacity on this week. Nothing had been measured on a server.
 
 Two of Valkey's clocks run in wall time, and a replay compresses trace time
 by `speedup`:
@@ -42,9 +43,10 @@ The rules, written before the model ran:
 
 ## The model
 
-`2026-12-29-ttl-sampled-eviction/model.rs` is a dependency-free Rust program
-(`rustc -O --edition 2021`). It was written from Valkey 8.1.1's `evict.c`,
-`expire.c` and `db.c`:
+[assets/2026-12-29-ttl-sampled-eviction/model.rs](assets/2026-12-29-ttl-sampled-eviction/model.rs)
+is a dependency-free Rust program (`rustc -O --edition 2021`). It was written
+from Valkey 8.1.1's `evict.c`, `expire.c` and `db.c`. The files named below are
+in the same directory.
 
 - **Eviction** (`evictionPoolPopulate`, `performEvictions`): 5 keys sampled
   per populate. Each goes into a persistent 16-entry pool, kept sorted by its
@@ -73,12 +75,18 @@ The rules, written before the model ran:
 
 Simplifications:
 
-- Samples are uniform without replacement; Valkey's
-  `hashtableSampleEntries` walks a random bucket region.
+- Samples are uniform without replacement. Valkey's `hashtableSampleEntries`
+  takes whole neighbouring buckets (7 slots each), so its samples are
+  correlated. "Bucket sampling" below measures the difference. The ± figures
+  cover seeds only, not this difference.
 - The expires scan order is a per-seed random permutation, not bucket order.
 - The slow cycle's 25 ms limit and the fast cycles are not modelled. The
   modelled slow cycle has no time limit. With at most 25,418 keys, a full
-  pass fits inside one real slow cycle's budget.
+  pass fits inside one real slow cycle's budget. In 8.1.1 a fast cycle
+  starts only after a cycle that hit its time limit, because
+  `stat_expired_stale_perc` is a fraction compared with 10.
+- Valkey counts client output buffers in `used_memory`, so a real store's key
+  count varies with the replies in flight. The model holds it fixed.
 - Requests have zero duration and run in arrival order, so none are in
   flight together. The replay of this week recorded 252 chunks stored twice
   because of overlap (`2026-12-27-freeinference-replay.md`).
@@ -134,9 +142,11 @@ Replay hours are the trace's 602,498 s divided by `speedup`.
 | 10 | 97.658% | −1.642 | −0.661 | 98.065% | −2.048 | −0.999 |
 | 300 | 97.480% | −1.464 | −0.597 | 98.065% | −2.048 | −0.999 |
 
-At 50%, no-TTL hits equal the unbounded bound (98.065%). Nothing evicted at
-that capacity was used again, so the TTL can only lose. The intermediate
-speedups fall between the rows shown; all are in `sweep-active.csv`.
+At 50%, no-TTL hits are within 39 chunks of the unbounded bound (98.065%) in
+every seed, and equal it in 13 of 20 seeds at each `speedup`. Almost nothing
+evicted at that capacity was used again, so a TTL has almost nothing to gain.
+The intermediate speedups fall between the rows shown; all are in
+`sweep-active.csv`.
 
 Counts per arm at 1%, `speedup = 1`, means over 20 seeds: no TTL evicted
 333,897 keys and expired none. With 15 min, 292,689 keys were evicted,
@@ -149,6 +159,22 @@ arm reached 1,525.
 evicts 41,208 fewer keys than no TTL, and 49,882 keys expire. Each object
 that expired before eviction reached it is a slot sampled eviction did not
 take from a recent object.
+
+### Bucket sampling
+
+`BUCKET_SAMPLES=1` samples whole neighbouring buckets instead of uniform keys,
+with a fixed table size and no rehash. 20 seeds per cell, all in
+`sweep-bucket.csv`. At 1%:
+
+| speedup | no TTL mean | 15 min gain | 15 min gain − gain at speedup 1 |
+|---|---|---|---|
+| 1 | 64.957% | +6.609 ± 0.062 | 0 |
+| 10 | 63.612% | +7.055 ± 0.078 | +0.446 ± 0.100 |
+| 30 | 60.233% | +9.005 ± 0.077 | +2.396 |
+
+At `speedup = 1`, 15 min still loses at 3% (−0.524 pp) and 50% (−0.999 pp). So
+the size of the gain at 1% depends on how keys are sampled, but the chosen
+`speedup` and the decision do not.
 
 ### What the gain depends on
 
@@ -170,7 +196,7 @@ take from a recent object.
 ## Decision
 
 - The 15-minute gain at 1% at `speedup = 1` is +4.89 pp, above the 1 pp
-  floor.
+  floor. With bucket sampling it is +6.61 pp.
 - The highest `speedup` whose gain is within 0.5 pp of `speedup = 1` is 10
   (+0.40 ± 0.07 pp). At 30 the gain differs by 2.0 pp.
 - One replay at `speedup = 10` takes 16.7 hours, over the 6-hour limit.

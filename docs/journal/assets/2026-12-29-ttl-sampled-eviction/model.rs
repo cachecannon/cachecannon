@@ -21,9 +21,9 @@
 //! cached_tokens = prefix * 256, or input_tokens - 1 when that reaches
 //! input_tokens.
 //!
-//! Capacity is a key count (equal-size objects), matching the task's rule
-//! that `maxmemory` is set so the no-TTL arm's steady key count is the
-//! intended share of distinct chunks.
+//! Capacity is a key count (equal-size objects), as if `maxmemory` were set
+//! so the no-TTL arm's steady key count is the intended share of distinct
+//! chunks.
 //!
 //! `speedup` compresses trace time into wall time: request wall ms =
 //! trace ms / speedup; TTL wall s = TTL trace s / speedup (must divide
@@ -32,7 +32,8 @@
 //!
 //! Deliberate simplifications (listed in the journal entry beside this file):
 //! - Eviction samples 5 present keys uniformly without replacement
-//!   (hashtableSampleEntries walks a random bucket region).
+//!   (hashtableSampleEntries takes whole neighbouring buckets). BUCKET_SAMPLES=1
+//!   samples by bucket instead.
 //! - The expiry scan order is a per-seed random permutation of key ids (the
 //!   real order is the expires hashtable's bucket order).
 //! - The slow cycle's 25 ms time limit and the fast cycles are not modelled:
@@ -49,7 +50,7 @@
 //!   ./model exactcheck-break-mru week.bin  # check B broken on purpose, must FAIL
 //!   ./model matrix week.bin 20 > m.csv     # the sweep, seeds 0..19
 //! Environment: NTHREADS, SPEEDUPS=1,10,..., NO_ACTIVE=1 (no active expiry),
-//! LRU_RES_MS (LRU clock resolution in wall ms; Valkey is 1000).
+//! BUCKET_SAMPLES=1 (sample by hashtable bucket), LRU_RES_MS (LRU clock resolution in wall ms; Valkey is 1000).
 
 use std::collections::BTreeSet;
 use std::env;
@@ -215,6 +216,8 @@ struct Store {
     // k's position in that order; expires holds the ranks of keys with a TTL.
     rank: Vec<u32>,
     key_of_rank: Vec<u32>,
+    // ranks of all present keys, for bucket sampling; empty otherwise
+    by_rank: BTreeSet<u32>,
     expires: BTreeSet<u32>,
     cursor: Option<u32>, // last rank scanned; None = start of table
     pool: Vec<(u64, u32)>, // (idle ms at sample time, key), ascending, <= 16
@@ -250,6 +253,7 @@ impl Store {
             pos: vec![u32::MAX; n],
             rank,
             key_of_rank,
+            by_rank: BTreeSet::new(),
             expires: BTreeSet::new(),
             cursor: None,
             pool: Vec::with_capacity(EVPOOL_SIZE),
@@ -267,6 +271,9 @@ impl Store {
         let i = k as usize;
         debug_assert!(self.present[i]);
         self.present[i] = false;
+        if bucket_samples() {
+            self.by_rank.remove(&self.rank[i]);
+        }
         // swap-remove from keys
         let p = self.pos[i] as usize;
         let last = *self.keys.last().unwrap();
@@ -290,6 +297,9 @@ impl Store {
         let i = k as usize;
         debug_assert!(!self.present[i]);
         self.present[i] = true;
+        if bucket_samples() {
+            self.by_rank.insert(self.rank[i]);
+        }
         self.pos[i] = self.keys.len() as u32;
         self.keys.push(k);
         self.lru[i] = now_s;
@@ -341,14 +351,53 @@ impl Store {
         }
     }
 
+    /// hashtableSampleEntries: from a random bucket, take whole buckets in
+    /// order until at least `n` entries are seen, replacing earlier picks at
+    /// random past `n`. A bucket holds 7 entries on average at most; the
+    /// bucket count is a power of two sized for the capacity and fixed (no
+    /// rehash). A key's bucket is its rank's slice of the rank space.
+    fn sample_buckets(&mut self, n: usize) -> [u32; SAMPLES] {
+        let ranks = self.rank.len() as u64;
+        let mut buckets = 1u64;
+        while buckets * 7 < self.cap as u64 + 1 {
+            buckets *= 2;
+        }
+        let mut sample = [0u32; SAMPLES];
+        let mut b = self.rng.below(buckets);
+        let mut seen = 0usize;
+        while seen < n {
+            let lo = (b * ranks).div_ceil(buckets) as u32;
+            let hi = ((b + 1) * ranks).div_ceil(buckets) as u32;
+            for &r in self.by_rank.range(lo..hi) {
+                let k = self.key_of_rank[r as usize];
+                seen += 1;
+                if seen <= n {
+                    sample[seen - 1] = k;
+                } else {
+                    let at = self.rng.below(seen as u64) as usize;
+                    if at < n {
+                        sample[at] = k;
+                    }
+                }
+            }
+            b = (b + 1) % buckets;
+        }
+        sample
+    }
+
     /// evictionPoolPopulate + the pool pick from performEvictions: free one
     /// key. Only called with at least one present key.
     fn evict_one(&mut self, now_s: u32) {
         loop {
-            // populate: sample up to 5 distinct present keys uniformly
+            // populate: sample up to 5 distinct present keys, uniformly
+            // unless BUCKET_SAMPLES=1
             let n = SAMPLES.min(self.keys.len());
             let mut sample = [0u32; SAMPLES];
             let mut got = 0usize;
+            if bucket_samples() {
+                sample = self.sample_buckets(n);
+                got = n;
+            }
             while got < n {
                 let k = self.keys[self.rng.below(self.keys.len() as u64) as usize];
                 if sample[..got].contains(&k) {
@@ -461,6 +510,12 @@ impl Store {
 /// check only.
 fn lru_res_ms() -> i64 {
     env::var("LRU_RES_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000)
+}
+
+/// BUCKET_SAMPLES=1: eviction samples neighbouring buckets, not uniform keys.
+fn bucket_samples() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env::var("BUCKET_SAMPLES").is_ok_and(|v| v == "1"))
 }
 
 fn no_active() -> bool {
