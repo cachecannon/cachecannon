@@ -30,7 +30,7 @@
 //! evenly); the LRU clock's 1 s and the expiry cycle's 100 ms stay in wall
 //! time.
 //!
-//! Deliberate simplifications (listed in the journal entry beside this file):
+//! Deliberate simplifications (listed in docs/journal/2026-12-29-ttl-sampled-eviction.md):
 //! - Eviction samples 5 present keys uniformly without replacement
 //!   (hashtableSampleEntries takes whole neighbouring buckets). BUCKET_SAMPLES=1
 //!   samples by bucket instead.

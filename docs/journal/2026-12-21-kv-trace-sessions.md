@@ -1,7 +1,7 @@
 # Session-linked KV traces for `kv_replay`, and session-aware replay
 
 - **Opened:** 2026-12-21
-- **Updated:** 2026-12-23
+- **Updated:** 2026-12-29
 - **Status:** OPEN. Decision 1 is done: `cachesim convert -f bailian`
   (pelikan-io/cachesim#23) converts the four Qwen-Bailian files with
   `session_id` set, cachecannon depends on kvtrace at that commit (#323), and
@@ -240,6 +240,11 @@ on the p90 TTLs. With expired objects removed only on lookup or eviction, the
 best combinations from the first grid lose to no TTL at every capacity run.
 This is a model, not a measurement of Valkey.
 
+So on the three Qwen-Bailian traces a per-workload idle TTL does not raise hits
+meaningfully, and no server measurement follows from this result. Limits:
+prompt expiry, one merge alignment and these workload proportions, equal object
+sizes, and two-hour windows.
+
 A third simulation ran one idle TTL for the whole store on FreeInference week
 2026-06-07, with sampled eviction and active expiry at the wall-clock rates each
 `speedup` implies
@@ -249,15 +254,11 @@ TTL at `speedup = 1` with uniformly sampled keys, and +6.61 pp with keys sampled
 by hash bucket. It lost at 3% and 50%, and lost at every capacity when expired
 objects were removed only on lookup or eviction. Valkey's LRU clock has 1 s
 resolution in wall time, so the gain changes with `speedup`: only 10 or less
-keeps it within 0.5 pp, and one replay of the week at 10 takes 16.7 hours. No
-server measurement followed. On this evidence one idle TTL may help a store of
-about 1% of the distinct chunks, where sampled eviction loses most against exact
-LRU (67.30% against 72.06%).
-
-So on these traces a per-workload idle TTL does not raise hits meaningfully,
-and no server measurement follows from this result. Limits: prompt expiry,
-one merge alignment and these workload proportions, equal object sizes, and
-two-hour windows.
+keeps it within 0.5 pp, and one replay of the week at 10 takes 16.7 hours, over
+the 6-hour limit set before that model ran. So no server measurement followed.
+On this evidence one idle TTL may help a store of about 1% of the distinct
+chunks, where sampled eviction loses most against exact LRU (67.30% against
+72.06%).
 
 `[workload.kv_replay] idle_ttl` sends such a TTL: `SET ... EX` on each store
 and `EXPIRE` on each hit. It has been tested against the mock server in
@@ -276,8 +277,12 @@ recently used objects. In the last case even one TTL for all workloads can
 raise hits if the server removes expired objects promptly; in the same model,
 on another trace, the gain disappears when they are removed only on lookup or
 eviction.
-Simulate the trace with sampled eviction first, then measure on a server if
-the gain is 1 pp or more.
+Simulate the trace with sampled eviction first, at the wall-clock rates of the
+`speedup` to be used. Measure on a server only if the gain is 1 pp or more at a
+`speedup` that keeps it within 0.5 pp of its value at `speedup = 1`, and a
+replay at that `speedup` fits the time available. FreeInference week 2026-06-07
+met the first condition and not the last; its own reopen conditions are in
+[2026-12-29-ttl-sampled-eviction.md](2026-12-29-ttl-sampled-eviction.md).
 
 ### Session-end DEL: not started
 
