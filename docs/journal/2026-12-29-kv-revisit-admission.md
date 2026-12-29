@@ -73,8 +73,8 @@ Inputs:
   Hugging Face dataset harvardMadsys/freeinference_agentic_trace (SHA-256
   `d146b14e…2efc`, `5c35b06a…4f10`), in `fi/`.
 
-Run `prep.py conv fi prep` (needs pyarrow and numpy). Copy `revisit-sim` out of
-the repository, rename `Cargo.toml.txt` to `Cargo.toml`, and build with
+Create `prep/`, then run `prep.py conv fi prep` (needs pyarrow and numpy). Copy
+`revisit-sim` out of the repository, rename `Cargo.toml.txt` to `Cargo.toml`, and build with
 `cargo build --release`. Then, in `prep/`:
 
 ```sh
@@ -116,6 +116,8 @@ cut -d, -f1-18 R1.csv   # results.csv
   +1.384 pp at 2% and +3.498 pp at 1%, but which of it and session-blind
   suppression is ahead changes at both capacities, so the two are not
   separated. The sign of the FreeInference difference also changes.
+  These runs are not in `results.csv`; they add the shift to every request time
+  in the `.rsim` file and rerun the simulator.
 
 ## Decision
 
