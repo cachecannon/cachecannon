@@ -1,7 +1,7 @@
 //! del-sim: session-end and context-mutation DEL against LRU alone in a
-//! bounded KV store (CANNON-237). Standalone, no dependencies.
+//! bounded KV store. Standalone, no dependencies.
 //!
-//! Model (CANNON-214 / CANNON-135): equal-size 256-token chunks, capacity in
+//! Model (as in 2026-12-29-mrr-demotion): equal-size 256-token chunks, capacity in
 //! chunks, zero request duration, requests in arrival order. Per request:
 //!   1. hit = longest prefix of the request's chunks present in the store;
 //!   2. arm 3 only, at transition = mutation: delete the previous step's

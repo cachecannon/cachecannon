@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compact markdown tables for the CANNON-237 doc.
+"""Compact markdown tables for the journal entry.
 usage: report.py <R1-w0607.csv> <R1-w0628.csv> <B1.csv> <D1.csv> <D1B.csv>"""
 import csv
 import statistics as st
