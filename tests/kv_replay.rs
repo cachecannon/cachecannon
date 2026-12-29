@@ -325,8 +325,14 @@ fn kv_replay_open_loop_follows_the_trace_clock() {
             );
         }
 
-        // The server saw each request's lookup about 200 ms after the previous
-        // one: neither back to back nor after the slow SET.
+        // Request n starts at its due time plus its recorded lag, and the
+        // server sees its lookup a short time after that. The lag check above
+        // accepts a start up to 50 ms late, so the gap between two lookups is
+        // 200 ms plus the difference of the two lags, not 200 ms flat. The
+        // remaining slack covers the lookup's own latency. It is well under
+        // 200 ms, so back-to-back requests (gap near 0), a request that
+        // waits for the slow SET (gap of 300 ms or more) and an ignored
+        // `speedup` (gap of 600 ms) all fall outside it.
         let log = server.log();
         let lookup_at = |chunk: u64| {
             log.iter()
@@ -334,11 +340,27 @@ fn kv_replay_open_loop_follows_the_trace_clock() {
                 .unwrap()
                 .at
         };
+        let lag_of = |id: u64| {
+            let r = rows.iter().find(|r| r.req_id == id).unwrap();
+            Duration::from_nanos(r.lag_ns.unwrap())
+        };
+        // A lookup can also be late for reasons the lag does not see (the
+        // first one follows the connection set-up, and a loaded host stalls
+        // a thread for tens of milliseconds), which narrows the gap when it
+        // is the earlier lookup that is late. The bounds leave 90 ms below
+        // and 80 ms above, so a gap of 100 ms or 300 ms is still rejected.
+        let (slack_lo, slack_hi) = (Duration::from_millis(90), Duration::from_millis(80));
         for (a, b) in [(1, 2), (2, 3)] {
             let gap = lookup_at(b).duration_since(lookup_at(a));
+            let expected = (Duration::from_millis(200) + lag_of(b)).saturating_sub(lag_of(a));
+            let lo = expected.saturating_sub(slack_lo);
+            let hi = expected + slack_hi;
             assert!(
-                gap >= Duration::from_millis(180) && gap < Duration::from_millis(260),
-                "lookups of requests {a} and {b} were {gap:?} apart"
+                gap >= lo && gap <= hi,
+                "lookups of requests {a} and {b} were {gap:?} apart, expected \
+                 {lo:?} to {hi:?} (200 ms plus lag difference, lags {:?} and {:?})",
+                lag_of(a),
+                lag_of(b)
             );
         }
         assert_eq!(cachecannon::metrics::KV_REQUESTS.value(), 3);
