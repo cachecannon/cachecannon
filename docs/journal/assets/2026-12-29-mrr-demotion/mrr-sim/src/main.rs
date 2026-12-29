@@ -1,17 +1,18 @@
 //! Demote-on-evict (multi-resolution retention, arXiv 2610.22863) against LRU
-//! at the same byte budget, in a bounded exact-LRU KV store (CANNON-214).
+//! at the same byte budget, in a bounded exact-LRU KV store.
 //!
-//! Model, as CANNON-135's `ttlsim` and CANNON-163's `revisit-sim`: zero
-//! request duration, each request processed at its arrival; the hit is the
-//! longest prefix of the request's full chunks present in the store (at any
-//! size); then every full chunk is touched head to tail, so the tail of the
-//! prompt ends most recent (kv_replay `set-from-miss`).
+//! Model, as in docs/journal/2026-12-21-kv-trace-sessions.md (Decision 2) and
+//! docs/journal/2026-12-29-kv-revisit-admission.md: zero request duration,
+//! each request processed at its arrival; the hit is the longest prefix of
+//! the request's full chunks present in the store (at any size); then every
+//! full chunk is touched head to tail, so the tail of the prompt ends most
+//! recent (kv_replay `set-from-miss`).
 //!
 //! Sizes: a full chunk costs 4 units, a demoted chunk 1 unit. The budget is
 //! in units.
 //!
 //! - `lru`: full chunks only; under pressure the least recently used chunk is
-//!   evicted. With a budget of 4k units this is CANNON-135's `lru` at k chunks.
+//!   evicted. With a budget of 4k units this is chunk-count LRU at k chunks.
 //! - `demote`: under pressure the least recently used *full* chunk is demoted
 //!   to 1 unit instead of evicted. Touching a demoted chunk (a prefix hit, or
 //!   a chunk past the hit prefix that set-from-miss rewrites) promotes it to
@@ -328,7 +329,7 @@ fn budget_of(cap_chunks: Option<u64>, arm: &str) -> (u64, Policy) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: mrr-sim <out.csv> <name=path>...  (a trace named `merged` runs at CANNON-135's shared capacities, lru only)");
+        eprintln!("usage: mrr-sim <out.csv> <name=path>...  (a trace named `merged` runs the lru arm only)");
         std::process::exit(2);
     }
     let mut w = BufWriter::new(File::create(&args[1]).unwrap());
@@ -384,7 +385,7 @@ small_share_ppm_sum,small_bytes_ppm_sum,wall_ms"
                 st.promotions,
                 st.discards,
                 st.peak_resident,
-                if budget == u64::MAX { st.peak_used } else { st.peak_used },
+                st.peak_used,
                 st.end_full,
                 st.end_small,
                 st.small_share_ppm_sum,

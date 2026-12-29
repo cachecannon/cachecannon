@@ -7,8 +7,10 @@ rows = list(csv.DictReader(open(sys.argv[1])))
 R = {(r["trace"], r["cap"], r["arm"]): r for r in rows}
 CAPS = ["50%", "25%", "10%", "5%", "2%", "1%"]
 TRACES = ["coder", "thinking", "traceA", "freeinference"]
-CANNON135 = {"50%": 916916, "25%": 897435, "10%": 837300, "5%": 754671,
-             "2%": 605155, "1%": 504302, "unbounded": 921458}
+# LRU hit chunks of the shared-store simulation in
+# docs/journal/2026-12-21-kv-trace-sessions.md, Decision 2.
+SHARED_LRU = {"50%": 916916, "25%": 897435, "10%": 837300, "5%": 754671,
+              "2%": 605155, "1%": 504302, "unbounded": 921458}
 
 
 def pct(r):
@@ -20,7 +22,7 @@ def f(x):
 
 
 print("## Control 1 (unbounded)\n")
-print("| trace | lru hit chunks | demote | lru-4x | touches - distinct-in-order? | demotions | discards |")
+print("| trace | lru hit chunks | demote | lru-4x | equal? | demotions | discards |")
 print("|---|---|---|---|---|---|---|")
 for t in TRACES:
     a, d, x = (R[(t, "unbounded", arm)] for arm in ["lru", "demote", "lru-4x"])
@@ -28,13 +30,13 @@ for t in TRACES:
     print(f"| {t} | {int(a['hit_chunks']):,} | {int(d['hit_chunks']):,} | {int(x['hit_chunks']):,} | "
           f"{'equal' if same else 'DIFFER'} | {d['demotions']} | {d['discards']} |")
 
-print("\n## Control 2 (merged, CANNON-135 capacities)\n")
-print("| cap | capacity (chunks) | lru hit chunks | CANNON-135 lru | diff |")
+print("\n## Control 2 (merged, the 2026-12-21 shared store)\n")
+print("| cap | capacity (chunks) | lru hit chunks | 2026-12-21 lru | diff |")
 print("|---|---|---|---|---|")
 for c in CAPS + ["unbounded"]:
     r = R[("merged", c, "lru")]
     h = int(r["hit_chunks"])
-    print(f"| {c} | {r['cap_chunks']} | {h:,} | {CANNON135[c]:,} | {h - CANNON135[c]} |")
+    print(f"| {c} | {r['cap_chunks']} | {h:,} | {SHARED_LRU[c]:,} | {h - SHARED_LRU[c]} |")
 
 print("\n## Per trace\n")
 verdict = {}

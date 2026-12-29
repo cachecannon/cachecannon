@@ -12,7 +12,8 @@ then the u32 chunk ids, dense from 0, concatenated in request order.
 
 Requests are stably sorted by timestamp (ns), so ties keep file order. Chunk
 ids are remapped densely per trace (np.unique); a remap does not change which
-touches hit. `merged` rebuilds CANNON-135's shared store: the three Bailian
+touches hit. `merged` rebuilds the shared store simulated in
+docs/journal/2026-12-21-kv-trace-sessions.md, Decision 2: the three Bailian
 traces with chunk and session ids offset per workload, sorted by (timestamp,
 workload index), file order within ties.
 """
