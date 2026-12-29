@@ -651,8 +651,8 @@ fn main() {
 
     match cmd {
         // Check A: unbounded, no TTL, in order must reproduce the replay
-        // journal's in-order bound exactly. `validate break-prefix` breaks
-        // the prefix rule on purpose and must FAIL.
+        // journal's in-order bound exactly. `validate-break-store` stores only
+        // the first missed chunk on purpose and must FAIL.
         "validate" | "validate-break-store" => {
             let brk = if cmd == "validate-break-store" {
                 Break::StoreFirstOnly

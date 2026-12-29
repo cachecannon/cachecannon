@@ -151,9 +151,10 @@ The intermediate speedups fall between the rows shown; all are in
 Counts per arm at 1%, `speedup = 1`, means over 20 seeds: no TTL evicted
 333,897 keys and expired none. With 15 min, 292,689 keys were evicted,
 49,882 expired actively and 0 lazily. The key count reached 508 in every
-arm. With a TTL at 3% and 50%, the store ended the week with 594 keys. At
-50% it peaked at 1,414 to 2,210 keys and never filled; at 3% the 15-minute
-arm reached 1,525.
+arm. With a TTL at 3% and 50%, the store ended the week with 594 keys. Over
+all speedups, at 50% it peaked at 1,414 to 2,210 keys and never filled; at
+3% the 15-minute arm reached 1,525 at every `speedup`, and the 5-minute arm
+only at 300.
 
 **Accounting check (inferred from the counters):** the 15-minute arm at 1%
 evicts 41,208 fewer keys than no TTL, and 49,882 keys expire. Each object
@@ -187,9 +188,11 @@ the size of the gain at 1% depends on how keys are sampled, but the chosen
   the gain. A 1 s clock at `speedup = 300` is 5 minutes of trace time. Within
   one tick every key has idle 0, so the pool cannot tell recent keys from
   old ones. To test that, `speedup = 300` was rerun with the clock at
-  `LRU_RES_MS` 100, 10 and 3, 20 seeds each. The no-TTL baseline rose to
-  62.82%, 67.05% and 67.31%. At 3 ms (1 s of trace time) it matches
-  `speedup = 1`, and the 15-minute gain there is +4.46 pp against +4.89 pp.
+  `LRU_RES_MS` 100, 10 and 3, 20 seeds each
+  (`SPEEDUPS=300 LRU_RES_MS=<n> model matrix week.bin 20`; the rows are not
+  committed). The no-TTL baseline rose to 62.82%, 67.05% and 67.31%. At
+  3 ms (1 s of trace time) it matches `speedup = 1`, and the 15-minute gain
+  there is +4.46 pp against +4.89 pp.
   Most of the rest is presumably the expiry cycle, which runs every 30 s of
   trace time at `speedup = 300`. That was not isolated.
 
