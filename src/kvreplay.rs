@@ -81,7 +81,7 @@
 //! at load counts each session's requests, so the last one is known when it
 //! is claimed; a trace with a request that has no `session_id`, or a version 2
 //! trace (whose requests list only the chunks after their local hit), is
-//! refused. One tracker ([`DeadTracker`]), shared by every worker, holds each
+//! refused. One tracker (`DeadTracker`), shared by every worker, holds each
 //! live session's touched chunks and, per chunk, how many live sessions have
 //! touched it.
 //!
