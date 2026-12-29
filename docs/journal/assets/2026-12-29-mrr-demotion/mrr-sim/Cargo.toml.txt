@@ -1,0 +1,16 @@
+[package]
+name = "mrr-sim"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[features]
+# Deliberate break: a hit on a demoted chunk leaves it demoted (no promotion).
+break-promote = []
+# Deliberate break: under pressure the demote arm discards a demoted copy
+# before demoting a full chunk whenever any demoted copy exists.
+break-discard-order = []
+
+[profile.release]
+debug = false
