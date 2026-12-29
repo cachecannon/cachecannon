@@ -3,20 +3,19 @@
 - **Opened:** 2026-12-29
 - **Status:** CLOSED. Against an unbounded Valkey on loopback, no request of
   Bailian coder or traceA started before its session's previous request had
-  finished storing, at `speedup` 1, 30, 100 or 300. Open release lost at most
-  0.0062% (coder) and 0.047% (traceA) of the in-order unbounded bound, all of
-  it on the first request of a session. No product change.
+  finished storing, at `speedup` 1 (coder only), 30, 100 or 300. Open release
+  lost at most 0.0062% (coder) and 0.047% (traceA) of the in-order unbounded
+  bound, all of it on the first request of a session. No product change.
 
 ## Problem
 
 `[workload.kv_replay]` in open loop starts each trace request at
 `timestamp / speedup` whether or not earlier requests have finished, and
 ignores `session_id` (`src/kvreplay.rs`, `docs/guide.md` "Timing"). An agent
-sends turn N+1 only after turn N's reply, so turn N+1's EXISTS cannot run
-before turn N's SETs have landed; open release can do that. arXiv 2612.37815
-found that a load test's turn-release rule decided its outcome, and that open
-release can send a turn an agent could not have sent. As `speedup` grows,
-trace gaps shrink toward the store's own latency, so the question was how
+sends turn N+1 only after turn N's reply; open release can send it before
+turn N has finished. arXiv 2612.37815 found that a load test's turn-release
+rule decided its outcome, and that open release can send a turn an agent
+could not have sent. As `speedup` grows, trace gaps shrink toward the store's own latency, so the question was how
 often this happens here and what it costs in cached tokens.
 
 An earlier replay of coder at `speedup = 30` cached 159,922,927 tokens against
@@ -40,11 +39,13 @@ The cause, requests in flight together, was assumed and not measured.
   to the end of the load (`ready_from = job.scheduled`), and with this config
   the store runs inline right after it
   (`store_inline = !vllm && store_target == 0`). Approximate: the
-  instruction-level gap between the two timers, and for a request with no
-  full chunk (`ready_ns = 0`) `end = start + lookup_ns + store_ns`. No new
-  `requests_out` column was needed.
+  instruction-level gap between the two timers. A request with no full chunk
+  sends nothing (`ready_ns`, `lookup_ns` and `store_ns` are 0), so its end is
+  its start. No new `requests_out` column was needed.
 - Within-session overlap: a request starts before its session's previous
-  request (in `req_id` order, which is timestamp order) ends. Cross-session
+  request (in `req_id` order, which is timestamp order) ends. Of the pairs,
+  15,289 of 16,605 (coder) and 16,627 of 19,957 (traceA) follow a request
+  with a full chunk; the rest follow one that sends nothing. Cross-session
   overlap: a request starts before the latest end of any earlier request in
   another session; denominator all requests, including the 3,408 (coder) and
   7,066 (traceA) with no full chunk.
@@ -70,31 +71,46 @@ to the trace's distinct chunks (coder 320,072, traceA 163,070).
 | traceA | 100 | 0 / 19,957 | 28.23% | 53,165,051 | 25,087 | 0.047% | 2.89 ms | 7.13 ms |
 | traceA | 300 | 0 / 19,957 | 31.66% | 53,167,866 | 22,272 | 0.042% | 2.87 ms | 2.23 ms |
 
+TraceA's smallest within-session gaps follow a request with no full chunk.
+After requests with one they are 29.0, 7.81 and 2.65 ms at 30, 100 and 300.
+
 Spreads: the two coder runs at 30 differ by 512 cached tokens, and by 4,096
 and 4,608 tokens from the earlier replay at 30 (a different build). No
-repeat was run on traceA. Loss does not differ between speedup 30, 100 and
-300 by more than those spreads on either trace; it does differ between 1 and
-30 on coder.
+repeat was run on traceA. Between speedup 30, 100 and 300, loss differs by at
+most 1,024 tokens on coder: more than the 512 between the two runs at 30,
+less than the 4,096 and 4,608 to the earlier build. On traceA it differs by
+up to 3,328 tokens and is not monotonic; with no repeat, growth there can be
+neither shown nor excluded. On coder, the loss at 30 (8,960 and 9,472)
+against 0 at speedup 1 exceeds all of these.
 
 Where the loss lands, comparing each request against its own in-order bound:
 every request that cached fewer tokens than its bound was the first request
-of its session (coder 6–7 requests per run, traceA 59–73), and each of them
-started before the request that first stored its first missed chunk had
-ended. That writer is in another session, 0–39 ms earlier in trace time.
-Requests with a session predecessor lost nothing in any run.
+of its session (6–7 requests per coder run at speedup 30 and above, 59–73 per
+traceA run), and each of them started before the request that first stored
+its first missed chunk had ended. That writer is in another session, 1–24 ms
+(coder) or 0–69 ms (traceA) earlier in trace time. Requests with a session
+predecessor lost nothing in any run.
 
 ## Inferred
 
 - The loss comes from requests of different sessions that share a prefix and
-  are 0–39 ms apart in the trace: at speedup 30 and above they are under
-  1.3 ms apart, shorter than the first one's load and store. The analysis
-  shows that every losing request overlapped the writer; it does not show the
-  overlap caused each miss.
-- Within-session overlap needs `smallest trace gap / speedup` (672 ms on
-  traceA, 1,048 ms on coder) to fall below a request's start-to-store-end
-  time. On loopback with 4 KiB objects the smallest measured gap at 300 was
-  still 2.23 ms (traceA) and 2.85 ms (coder). A remote store, larger objects or a loaded
-  server lengthen it and lower the crossover speedup. Not measured.
+  are close together in the trace (0–69 ms), at most 1.2 ms apart when
+  replayed. Most of those gaps are shorter than the first request's lookup,
+  load and store; in the rest, the first request's later start made them
+  overlap. The analysis shows that every losing request overlapped the
+  writer; it does not show the overlap caused each miss.
+- Why loss does not keep growing past 30 is open. More prefix-sharing pairs
+  come within reach as speedup rises, but requests also finish sooner: the
+  median end minus due time of traceA requests with a full chunk is 1.13 ms
+  at 30 and 0.24 ms at 300.
+- Within-session overlap needs the scaled trace gap to fall below the
+  previous request's time to finish storing. The smallest trace gap after a
+  request with a full chunk is 1,048 ms on coder and 878 ms on traceA. At
+  300 the smallest measured gaps after such requests were 2.85 ms (coder)
+  and 2.65 ms (traceA), while the slowest request ended 4.05 ms and 4.75 ms
+  after it was due, so a slow request before a short gap could overlap at
+  300. A remote store, larger objects or a loaded server lengthen that time
+  and lower the crossover speedup. Not measured.
 - A session-keyed held release rule would not have recovered any of the
   measured loss, since no losing request had a session predecessor.
 
