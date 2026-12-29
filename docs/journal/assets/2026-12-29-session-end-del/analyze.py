@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize del-sim matrix CSVs. usage: analyze.py <csv>...
+"""Summarize del-sim matrix CSVs. usage: analyze.py [--unbounded-from=<csv>] <csv>...
 Per (trace, model, cap, arm): mean / sd / range of the chunk hit ratio over
 seeds, gain over arm 1 (difference of means) with its standard error
 sqrt(sd_a^2/n_a + sd_1^2/n_1), z = gain / se, and the share of the distance
@@ -11,7 +11,13 @@ from collections import defaultdict
 
 ORDER = ["0.25", "0.5", "1", "1.5", "2", "3", "5", "unbounded"]
 rows = []
-for p in sys.argv[1:]:
+args = sys.argv[1:]
+while args and args[0].startswith("--unbounded-from="):
+    # take only the unbounded exact rows from another file (BUCKET_SAMPLES runs have none)
+    rows += [r for r in csv.DictReader(open(args[0].split("=", 1)[1]))
+             if r["cap_pct"] == "unbounded" and r["model"] == "Exact"]
+    args = args[1:]
+for p in args:
     rows += list(csv.DictReader(open(p)))
 g = defaultdict(list)
 for r in rows:

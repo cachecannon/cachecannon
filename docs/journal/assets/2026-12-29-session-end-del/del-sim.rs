@@ -28,6 +28,7 @@
 //! Run:   del-sim matrix <out.csv> name=path.dsim:week_end_abs_ms[:arms] ...
 //!        del-sim control name=path.dsim:week_end_abs_ms
 //! Deliberate break: rustc --cfg break_refs --test ... must fail 2 tests.
+//! SPEEDUP (default 1): trace ms / SPEEDUP = wall ms for the sampled model's 1 s LRU clock.
 //! Env: NTHREADS (default 16), SEEDS (default 20), BUCKET_SAMPLES=1, BREAK=refs
 //! (deliberate break: session-end DEL ignores other live sessions).
 
@@ -185,6 +186,11 @@ enum Model {
 
 const EVPOOL_SIZE: usize = 16;
 const SAMPLES: usize = 5;
+
+fn speedup() -> i64 {
+    static V: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env::var("SPEEDUP").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
 
 fn bucket_samples() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -396,6 +402,8 @@ enum Arm {
     SessEnd,
     SessMut,
     Oracle,
+    /// Diagnostic, not in the task: mutation DEL only, no session-end DEL.
+    MutOnly,
 }
 
 #[derive(Clone, Copy)]
@@ -408,6 +416,8 @@ struct Cfg {
     /// out of the session-end DEL.
     skip_near_end: bool,
     break_refs: bool,
+    /// Diagnostic, not in the task: DEL removes only chunks never touched again.
+    dead_only: bool,
 }
 
 #[derive(Default, Clone)]
@@ -442,6 +452,7 @@ fn run(tr: &Trace, cfg: Cfg) -> Out {
     let mut dead_res: u64 = 0;
     let mut ev: Vec<u32> = Vec::new();
     let del_arm = matches!(cfg.arm, Arm::SessEnd | Arm::SessMut);
+    let mut_arm = matches!(cfg.arm, Arm::SessMut | Arm::MutOnly);
     // deliberate break, compiled in with `--cfg break_refs`: ignore other live sessions
     let cfg = Cfg { break_refs: cfg.break_refs || cfg!(break_refs), ..cfg };
 
@@ -449,7 +460,9 @@ fn run(tr: &Trace, cfg: Cfg) -> Out {
     macro_rules! del {
         ($k:expr, $counter:ident) => {{
             let k: u32 = $k;
-            if st.present[k as usize] {
+            let lp0 = last_pos[k as usize];
+            let future = lp0 != NONE && tr.next_use[lp0 as usize] != NONE;
+            if st.present[k as usize] && !(cfg.dead_only && future) {
                 st.remove(k);
                 if dead[k as usize] {
                     dead_res -= 1;
@@ -470,7 +483,8 @@ fn run(tr: &Trace, cfg: Cfg) -> Out {
     }
 
     for (i, r) in tr.reqs.iter().enumerate() {
-        let now_s = (r.t_ms / 1000) as u32;
+        // SPEEDUP compresses trace time into wall time; Valkey's LRU clock stays 1 s of wall time.
+        let now_s = (r.t_ms / speedup() / 1000) as u32;
         let ids = &tr.chunks[r.c0 as usize..r.c1 as usize];
         // 1. lookup
         let prefix = ids.iter().take_while(|&&k| st.present[k as usize]).count();
@@ -487,7 +501,7 @@ fn run(tr: &Trace, cfg: Cfg) -> Out {
                 o.mut_no_prev += 1;
             } else {
                 o.mut_events += 1;
-                if cfg.arm == Arm::SessMut {
+                if mut_arm {
                     let pr = &tr.reqs[j as usize];
                     let pids = &tr.chunks[pr.c0 as usize..pr.c1 as usize];
                     let shared = pids.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count();
@@ -576,6 +590,7 @@ fn arm_name(a: Arm, skip: bool) -> String {
         Arm::SessEnd => "2-sessend",
         Arm::SessMut => "3-sessmut",
         Arm::Oracle => "4-oracle",
+        Arm::MutOnly => "d-mutonly",
     };
     if skip { format!("{s}-skipnear") } else { s.to_string() }
 }
@@ -625,9 +640,11 @@ fn main() {
                 let (name, path, end, arms) = parse_spec(spec);
                 let tr = load(&path, end);
                 trace_summary(&name, &tr);
-                let arms: Vec<(Arm, bool)> = match arms.as_deref() {
-                    Some("12") => vec![(Arm::Lru, false), (Arm::SessEnd, false), (Arm::SessEnd, true)],
-                    _ => vec![(Arm::Lru, false), (Arm::SessEnd, false), (Arm::SessMut, false), (Arm::Oracle, false), (Arm::SessEnd, true), (Arm::SessMut, true)],
+                // (arm, skip_near_end, dead_only)
+                let arms: Vec<(Arm, bool, bool)> = match arms.as_deref() {
+                    Some("12") => vec![(Arm::Lru, false, false), (Arm::SessEnd, false, false), (Arm::SessEnd, true, false)],
+                    Some("diag") => vec![(Arm::Lru, false, false), (Arm::MutOnly, false, false), (Arm::SessEnd, false, true), (Arm::SessMut, false, true)],
+                    _ => vec![(Arm::Lru, false, false), (Arm::SessEnd, false, false), (Arm::SessMut, false, false), (Arm::Oracle, false, false), (Arm::SessEnd, true, false), (Arm::SessMut, true, false)],
                 };
                 traces.push((name, tr, arms));
             }
@@ -640,9 +657,9 @@ fn main() {
                     }
                     for (pn, cap) in &caps {
                         let ns = if model == Model::Exact || *cap == 0 { 1 } else { seeds };
-                        for &(arm, skip) in arms {
+                        for &(arm, skip, dead_only) in arms {
                             for seed in 0..ns {
-                                jobs.push((ti, pn.clone(), Cfg { arm, model, cap: *cap, seed, skip_near_end: skip, break_refs }));
+                                jobs.push((ti, pn.clone(), Cfg { arm, model, cap: *cap, seed, skip_near_end: skip, break_refs, dead_only }));
                             }
                         }
                     }
@@ -666,7 +683,7 @@ fn main() {
                         let o = run(tr, cfg);
                         let l = format!(
                             "{},{:?},{},{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{:.6},{:.1}",
-                            name, cfg.model, arm_name(cfg.arm, cfg.skip_near_end), pn, cfg.cap, cfg.seed,
+                            name, cfg.model, format!("{}{}", arm_name(cfg.arm, cfg.skip_near_end), if cfg.dead_only { "-deadonly" } else { "" }), pn, cfg.cap, cfg.seed,
                             o.hits, tr.chunks.len(), 100.0 * o.hits as f64 / tr.chunks.len() as f64,
                             o.evicted, o.inserts, o.del_sess, o.del_mut, o.del_retouched, o.del_sess_retouched, o.del_mut_retouched_same,
                             o.del_oracle, o.mut_events, o.mut_no_prev, o.switches,
@@ -694,7 +711,7 @@ fn main() {
                 let (name, path, end, _) = parse_spec(spec);
                 let tr = load(&path, end);
                 trace_summary(&name, &tr);
-                let base = |arm, cap| Cfg { arm, model: Model::Exact, cap, seed: 0, skip_near_end: false, break_refs };
+                let base = |arm, cap| Cfg { arm, model: Model::Exact, cap, seed: 0, skip_near_end: false, break_refs, dead_only: false };
                 let a1 = run(&tr, base(Arm::Lru, 0));
                 let a4 = run(&tr, base(Arm::Oracle, 0));
                 let ok4 = a1.per_req_hits == a4.per_req_hits;
@@ -781,7 +798,7 @@ mod tests {
         derive(reqs, chunks, distinct, ns, i64::MAX / 2)
     }
     fn cfg(arm: Arm, model: Model, cap: usize) -> Cfg {
-        Cfg { arm, model, cap, seed: 0, skip_near_end: false, break_refs: false }
+        Cfg { arm, model, cap, seed: 0, skip_near_end: false, break_refs: false, dead_only: false }
     }
 
     /// Naive exact LRU with a Vec (MRU at end) as reference.
