@@ -95,9 +95,10 @@
 //! - Session end (`"session-end"`, and in `"session-end+divergence"`). Once a
 //!   session's last request has been claimed and every one of its claimed
 //!   requests has finished, its SETs answered or its store dropped at a full
-//!   `store_queue` (a failed request counts as finished), the session ends: it stops counting as a toucher of its
-//!   chunks, and the chunks then touched by no live session are DELed, every
-//!   object on every storing rank, before the request is counted finished.
+//!   `store_queue` (a failed request counts as finished), the session ends:
+//!   it stops counting as a toucher of its chunks, and the chunks then
+//!   touched by no live session are DELed, every object on every storing
+//!   rank, before the request is counted finished.
 //!   The DEL goes on the connection that finished the request: the one that
 //!   looked up when it stores inline, has no SETs or had its store dropped;
 //!   otherwise, with `store_connections`, the store connection, and with
@@ -118,11 +119,11 @@
 //! - A session-end DEL removes no chunk that a live session has touched by the
 //!   time it is decided. A divergence DEL removes no chunk that another live
 //!   session, or a request of its own session claimed after the previous one
-//!   (the request itself included), has touched by then. The chunks of a session's end, or of one divergence,
-//!   are decided once, just before the first of their DELs is sent. A request
-//!   claimed after that can find a chunk, or store it, on another connection
-//!   before the DEL arrives; the DEL then removes it, and that request's GET
-//!   can come back nil.
+//!   (the request itself included), has touched by then. The chunks of a
+//!   session's end, or of one divergence, are decided once, just before the
+//!   first of their DELs is sent. A request claimed after that can find a
+//!   chunk, or store it, on another connection before the DEL arrives; the
+//!   DEL then removes it, and that request's GET can come back nil.
 //! - DELs are pipelined, at most `connection.pipeline_depth` in flight, and
 //!   share the request's deadline timer. A DEL answered with an error is
 //!   counted (`kv_del_errors`, `request_errors`) and does not fail the
