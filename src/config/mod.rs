@@ -2431,8 +2431,10 @@ mod validation_tests {
         }
         assert!(release("release = \"session\"").is_err());
         // idle_ttl and del_dead apply.
-        release("release = \"session-sequential\"\nidle_ttl = \"300s\"\ndel_dead = \"session-end\"")
-            .unwrap();
+        release(
+            "release = \"session-sequential\"\nidle_ttl = \"300s\"\ndel_dead = \"session-end\"",
+        )
+        .unwrap();
     }
 
     #[test]

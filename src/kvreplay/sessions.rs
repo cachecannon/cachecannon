@@ -203,7 +203,9 @@ impl SessionGate {
         tracing::info!(
             sessions = left.len(),
             requests_without_session = single,
-            max_sessions = cfg.max_sessions.map_or("unlimited".to_string(), |m| m.to_string()),
+            max_sessions = cfg
+                .max_sessions
+                .map_or("unlimited".to_string(), |m| m.to_string()),
             decode_tokens_per_sec = cfg
                 .decode_tokens_per_sec
                 .map_or("none".to_string(), |r| r.to_string()),
@@ -319,7 +321,10 @@ impl SessionGate {
                     .expect("fewer than max_sessions active and none unused: one was freed"),
             };
             st.active += 1;
-            let s = st.sessions.get_mut(&key).expect("a waiting session is held");
+            let s = st
+                .sessions
+                .get_mut(&key)
+                .expect("a waiting session is held");
             s.admitted = true;
             let first = s
                 .queue
@@ -404,7 +409,10 @@ mod tests {
         assert!(timing_warning(&meta, KvRelease::Timestamp).is_none());
         meta.insert(TIMING_KEY.to_string(), "open-loop".to_string());
         assert!(timing_warning(&meta, KvRelease::Timestamp).is_none());
-        meta.insert(TIMING_KEY.to_string(), TIMING_SESSION_SEQUENTIAL.to_string());
+        meta.insert(
+            TIMING_KEY.to_string(),
+            TIMING_SESSION_SEQUENTIAL.to_string(),
+        );
         let w = timing_warning(&meta, KvRelease::Timestamp).unwrap();
         assert!(w.contains("release = \"timestamp\""), "{w}");
         assert!(timing_warning(&meta, KvRelease::SessionSequential).is_none());
