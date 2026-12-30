@@ -198,7 +198,11 @@ store_ns,recorded,store_queue_ns,ready_ns,store_dropped,local_chunks,gpu_skip_ch
 /// The replay holds at most this many requests in the channel, plus one in
 /// the reader's blocked send, its current decoded batch, one held by each
 /// worker's dispatcher, those handed back after a closed connection, and one
-/// in flight per connection, whatever the file's length.
+/// in flight per connection, whatever the file's length. With
+/// `release = "session-sequential"` the gate (`sessions::SessionGate`) also
+/// holds every request it has read and not yet released, which is not
+/// bounded by this: up to the whole trace when sessions run behind trace
+/// time.
 const READ_AHEAD: usize = 16_384;
 
 /// A trace being replayed and the state of its replay, shared by every

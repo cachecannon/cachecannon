@@ -24,10 +24,14 @@
 //!   of the request's load plus its `output_tokens` at that rate, divided by
 //!   `speedup`.
 //!
-//! Since every due time is at least the request's own timestamp divided by
-//! `speedup`, reading the trace up to the present in trace time is enough to
-//! find every request before it is due, and the gate reads no further than
-//! one request past it.
+//! Every due time is at least the request's own timestamp divided by
+//! `speedup`, so the gate reads the trace up to one request past the present
+//! in trace time. A dispatcher with nothing due sleeps no later than the
+//! trace time of that last request read, even when it is held, so the
+//! requests behind it are read when they come due; a request is found late
+//! only when no worker has an idle connection or the reader thread is behind.
+//! Requests read and not yet released are held here, beyond the reader's
+//! read-ahead: up to the whole trace when sessions run behind trace time.
 
 use super::{Divergence, KvJob, KvReplay};
 use kvtrace::{Request, RequestReader};
@@ -57,13 +61,14 @@ pub(super) fn timing_warning(
          assume zero serving latency, so with release = \"{}\" a session's requests can \
          overlap and the replay is not the recorded workload's timing; set release = \
          \"session-sequential\" to start each request its gap after the previous one \
-         finishes",
+         finishes (with speedup > 0; closed loop, speedup = 0, ignores the gaps)",
         release.as_str()
     ))
 }
 
 /// What a session is keyed on. A request with no `session_id` is a session
-/// of its own.
+/// of its own, keyed on its `req_id`; requests with no `session_id` that
+/// share a `req_id` share that session and run one after the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     Session(u64),
@@ -120,7 +125,7 @@ impl Ord for Ready {
 #[derive(Default)]
 struct GateState {
     /// Requests of each session not yet over, from the scan at load.
-    left: HashMap<u64, u32>,
+    left: HashMap<Key, u32>,
     sessions: HashMap<Key, GateSession>,
     /// Sessions read and not yet admitted, in trace order of their first
     /// request.
@@ -160,8 +165,10 @@ impl GateState {
 pub(super) enum Take {
     /// A request due now.
     Job(KvJob),
-    /// Nothing is due: when the earliest released request is, and whether
-    /// the reader thread had not read as far as the present.
+    /// Nothing is due: when to look again (the earliest released request's
+    /// due time, or the trace due time of the last request read, whichever
+    /// is earlier), and whether the reader thread had not read as far as the
+    /// present.
     Wait {
         next: Option<Instant>,
         reader_behind: bool,
@@ -185,15 +192,19 @@ impl SessionGate {
     pub(super) fn scan(cfg: &crate::config::KvReplay, first_ts: i64) -> Result<Self, String> {
         let trace_err = |e: kvtrace::Error| format!("kv_replay trace {}: {e}", cfg.trace.display());
         let mut reader = RequestReader::open(&cfg.trace).map_err(trace_err)?;
-        let mut left: HashMap<u64, u32> = HashMap::new();
+        let mut left: HashMap<Key, u32> = HashMap::new();
         let mut single = 0u64;
         while let Some(req) = reader.next().transpose().map_err(trace_err)? {
-            match req.session_id {
-                Some(s) => *left.entry(s).or_default() += 1,
-                None => single += 1,
+            if req.session_id.is_none() {
+                single += 1;
             }
+            *left.entry(key_of(&req)).or_default() += 1;
         }
-        if left.is_empty() {
+        let sessions = left
+            .keys()
+            .filter(|k| matches!(k, Key::Session(_)))
+            .count();
+        if sessions == 0 {
             tracing::warn!(
                 "kv_replay release = \"session-sequential\": no request of the trace has a \
                  session_id, so each is a session of its own and every request is released at \
@@ -201,7 +212,7 @@ impl SessionGate {
             );
         }
         tracing::info!(
-            sessions = left.len(),
+            sessions,
             requests_without_session = single,
             max_sessions = cfg
                 .max_sessions
@@ -241,20 +252,7 @@ impl SessionGate {
     /// trace up to `now` first.
     pub(super) fn take(&self, kv: &KvReplay, start: Instant, now: Instant) -> Take {
         let mut st = self.state.lock().unwrap();
-        let mut reader_behind = false;
-        while !st.exhausted && st.read_to.is_none_or(|d| d <= now) {
-            match kv.requests.try_recv() {
-                Ok(req) => {
-                    st.read_to = Some(self.trace_due(start, &req));
-                    self.read(&mut st, start, req);
-                }
-                Err(crossbeam_channel::TryRecvError::Empty) => {
-                    reader_behind = true;
-                    break;
-                }
-                Err(crossbeam_channel::TryRecvError::Disconnected) => st.exhausted = true,
-            }
-        }
+        let reader_behind = self.read_until(&mut st, start, now, &kv.requests);
         if st.next_due().is_some_and(|d| d <= now) {
             let Reverse(r) = st.ready.pop().expect("peeked");
             // Entered in `del_dead`'s tracker in release order, under the
@@ -263,8 +261,47 @@ impl SessionGate {
             return Take::Job(KvJob::new(r.req, Some(r.due), diverge));
         }
         Take::Wait {
-            next: st.next_due(),
+            next: Self::wake_at(&st, now),
             reader_behind,
+        }
+    }
+
+    /// Read the trace from `requests` up to one request past `now` in trace
+    /// time. Returns whether the reader thread had not read that far.
+    fn read_until(
+        &self,
+        st: &mut GateState,
+        start: Instant,
+        now: Instant,
+        requests: &crossbeam_channel::Receiver<Request>,
+    ) -> bool {
+        while !st.exhausted && st.read_to.is_none_or(|d| d <= now) {
+            match requests.try_recv() {
+                Ok(req) => {
+                    st.read_to = Some(self.trace_due(start, &req));
+                    self.read(st, start, req);
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => return true,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => st.exhausted = true,
+            }
+        }
+        false
+    }
+
+    /// When a dispatcher with nothing due at `now` should look again: the
+    /// earliest released request's due time, or the trace due time of the
+    /// last request read if that is earlier. That request may be held (its
+    /// session busy, or waiting for a slot), and the requests behind it are
+    /// read only when the gate is next asked, so without `read_to` they could
+    /// be found up to `IDLE_SLEEP_MAX` late. `read_to` counts only while it
+    /// is ahead of `now` and the trace is not exhausted: a reader that is
+    /// behind leaves it in the past, where it would give a zero sleep and a
+    /// spin, and is polled at `START_POLL` instead.
+    fn wake_at(st: &GateState, now: Instant) -> Option<Instant> {
+        let read_next = st.read_to.filter(|&d| !st.exhausted && d > now);
+        match (st.next_due(), read_next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -351,18 +388,15 @@ impl SessionGate {
     ) -> Option<Instant> {
         let key = key_of(req);
         let mut st = self.state.lock().unwrap();
-        let ended = match key {
-            Key::Session(id) => match st.left.get_mut(&id) {
-                Some(n) if *n > 1 => {
-                    *n -= 1;
-                    false
-                }
-                _ => {
-                    st.left.remove(&id);
-                    true
-                }
-            },
-            Key::Single(_) => true,
+        let ended = match st.left.get_mut(&key) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            _ => {
+                st.left.remove(&key);
+                true
+            }
         };
         if ended {
             if st.sessions.remove(&key).is_some() {
@@ -419,6 +453,21 @@ mod tests {
     }
 
     fn gate(max_sessions: Option<usize>, decode: Option<f64>, left: &[(u64, u32)]) -> SessionGate {
+        gate_keys(
+            max_sessions,
+            decode,
+            &left
+                .iter()
+                .map(|&(s, n)| (Key::Session(s), n))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn gate_keys(
+        max_sessions: Option<usize>,
+        decode: Option<f64>,
+        left: &[(Key, u32)],
+    ) -> SessionGate {
         SessionGate {
             speedup: 2.0,
             first_ts: 0,
@@ -516,5 +565,78 @@ mod tests {
         let mut st = g.state.lock().unwrap();
         g.read(&mut st, start, req(2, 1, 100));
         assert_eq!(st.next_due(), Some(end + Duration::from_millis(50)));
+    }
+
+    /// A held last-read request bounds the dispatcher's sleep by its trace
+    /// due time, so the requests behind it are read when they come due.
+    #[test]
+    fn a_held_request_bounds_the_wait_by_read_to() {
+        let g = gate(None, None, &[(1, 2), (2, 1)]);
+        let start = Instant::now();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(req(1, 1, 0)).unwrap();
+        // Held: session 1's first request is not over. Due 50 ms in trace
+        // time at speedup 2.
+        tx.send(req(2, 1, 100)).unwrap();
+        tx.send(req(3, 2, 120)).unwrap();
+        let mut st = g.state.lock().unwrap();
+        assert!(!g.read_until(&mut st, start, start, &rx));
+        assert_eq!(st.read_to, Some(start + Duration::from_millis(50)));
+        // The first request is taken; the second is held, the third unread.
+        st.ready.pop();
+        assert!(st.ready.is_empty());
+        let next = SessionGate::wake_at(&st, start).expect("a wakeup");
+        assert!(next <= st.read_to.unwrap(), "woken after read_to");
+        // At read_to the third request is read and released at its time.
+        let at = start + Duration::from_millis(50);
+        g.read_until(&mut st, start, at, &rx);
+        assert_eq!(st.next_due(), Some(start + Duration::from_millis(60)));
+    }
+
+    /// A reader that is behind, or exhausted, leaves no `read_to` in the past
+    /// to wake at: that would be a zero sleep and a spin.
+    #[test]
+    fn a_past_read_to_is_no_wakeup() {
+        let g = gate(None, None, &[(1, 1)]);
+        let start = Instant::now();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(req(1, 1, 0)).unwrap();
+        let mut st = g.state.lock().unwrap();
+        let now = start + Duration::from_secs(1);
+        assert!(g.read_until(&mut st, start, now, &rx), "reader behind");
+        st.ready.pop();
+        assert_eq!(SessionGate::wake_at(&st, now), None);
+        drop(tx);
+        assert!(!g.read_until(&mut st, start, now, &rx));
+        assert!(st.exhausted);
+        assert_eq!(SessionGate::wake_at(&st, now), None);
+    }
+
+    /// Requests with no `session_id` that share a `req_id` share a session:
+    /// the second waits for the first and neither is lost.
+    #[test]
+    fn requests_sharing_a_req_id_run_one_after_the_other() {
+        let g = gate_keys(None, None, &[(Key::Single(7), 2)]);
+        let single = |ms: i64| Request::new(ms * 1_000_000, 7, 16, 100, vec![7]);
+        let start = Instant::now();
+        let mut st = g.state.lock().unwrap();
+        g.read(&mut st, start, single(0));
+        st.ready.pop();
+        g.read(&mut st, start, single(100));
+        assert!(st.ready.is_empty(), "the second waits for the first");
+        drop(st);
+        let end = start + Duration::from_millis(10);
+        assert_eq!(
+            g.over(start, &single(0), end, None),
+            Some(end + Duration::from_millis(50))
+        );
+        let mut st = g.state.lock().unwrap();
+        assert_eq!(st.active, 1);
+        st.ready.pop();
+        drop(st);
+        assert_eq!(g.over(start, &single(100), end, None), None);
+        let st = g.state.lock().unwrap();
+        assert_eq!(st.active, 0);
+        assert!(st.sessions.is_empty() && st.left.is_empty());
     }
 }

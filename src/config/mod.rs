@@ -2420,6 +2420,22 @@ mod validation_tests {
                 "release = \"session-sequential\"\ndecode_tokens_per_sec = 0",
                 "decode_tokens_per_sec must be finite and > 0",
             ),
+            (
+                "release = \"session-sequential\"\ndecode_tokens_per_sec = -1.0",
+                "decode_tokens_per_sec must be finite and > 0",
+            ),
+            (
+                "release = \"session-sequential\"\ndecode_tokens_per_sec = nan",
+                "decode_tokens_per_sec must be finite and > 0",
+            ),
+            (
+                "release = \"session-sequential\"\ndecode_tokens_per_sec = inf",
+                "decode_tokens_per_sec must be finite and > 0",
+            ),
+            (
+                "release = \"session-sequential\"\ndecode_tokens_per_sec = -inf",
+                "decode_tokens_per_sec must be finite and > 0",
+            ),
             ("max_sessions = 4", "max_sessions needs release"),
             (
                 "decode_tokens_per_sec = 50",

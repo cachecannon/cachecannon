@@ -347,7 +347,9 @@ how tokens are counted, and what a version 2 trace changes.
 ```toml
 [workload.kv_replay]
 # kvtrace request trace (Parquet), in timestamp order (kvtrace enforces it).
-# Read during the run, at most 16,384 requests ahead of the replay.
+# Read during the run, at most 16,384 requests ahead of the replay; with
+# release = "session-sequential", requests read and not yet due are held too
+# (see "Reading" below).
 trace = "requests.parquet"
 
 # Trace time is divided by this: 10 replays ten times faster than recorded.
@@ -583,8 +585,10 @@ overlap; the run logs a warning when the footer says `session-sequential` and
   at the later of that and the time a slot freed. A later request is due its
   gap, its timestamp minus the previous request's, divided by `speedup`,
   after the previous request of its session finished. A request with no
-  `session_id` is a session of its own, so it is due at its timestamp
-  divided by `speedup`, as under `release = "timestamp"`.
+  `session_id` is a session of its own, keyed on its `req_id`, so it is due
+  at its timestamp divided by `speedup`, as under `release = "timestamp"`;
+  requests with no `session_id` that share a `req_id` are one session and
+  run one after the other.
 - **Finished** is where the replay counts a request finished or failed: its
   SETs answered, wherever they were sent (inline, on a store connection with
   `store_connections`, or as tasks with `client = "vllm"`), or at once when
@@ -596,8 +600,8 @@ overlap; the run logs a warning when the footer says `session-sequential` and
 - **Decode.** Without `decode_tokens_per_sec`, the release is gaps only: a
   session's requests follow each other by their gaps plus the store's own
   latency, with no time for the model to generate the response. Sessions
-  then run faster than they would against an engine, so more of them overlap
-  less, and each holds its chunks for less of the run: the working set the
+  then run faster than they would against an engine, so fewer of them are
+  live at once, and each holds its chunks for less of the run: the working set the
   store sees at once is smaller than against an engine, and a bounded store
   scores better than it would. With `decode_tokens_per_sec`, a request's
   decode is its `output_tokens` at that rate, in trace time, run from the end
@@ -618,7 +622,10 @@ overlap; the run logs a warning when the footer says `session-sequential` and
 - **Failures.** A failed request, including one that timed out or whose
   connection closed, is over when it is counted failed, and its session's
   next request is due its gap after that. A failure does not hold its session
-  or the run.
+  or the run. With `client = "vllm"` a request fails at its first failed SET
+  while its other SET tasks may still be queued or in flight, so those can
+  overlap the session's next request: the requests of a session never
+  overlap except after such a failure.
 - **Sessions over workers.** One gate, shared by every worker, holds each
   session's requests until they are due and keeps the released ones by due
   time; a worker's dispatcher hands the earliest due one to an idle
@@ -626,23 +633,30 @@ overlap; the run logs a warning when the footer says `session-sequential` and
   one timer per worker. A request released by a finish on a worker wakes that
   worker's dispatcher; another worker's dispatcher finds it at its next
   wakeup, at most 50 ms later.
-- **Reading.** The gate reads the trace up to the present in trace time, and
-  since every due time is at least the request's timestamp divided by
-  `speedup`, no request is read late. Requests of sessions behind their trace
-  time are held in memory until due: with `max_sessions`, every request of
-  every waiting session read so far. A pass over the whole trace at load
+- **Reading.** The gate reads the trace up to one request past the present
+  in trace time, and every due time is at least the request's timestamp
+  divided by `speedup`. A dispatcher with an idle connection sleeps no later
+  than the trace time of the last request read, even when that request is
+  held, so the requests behind it are read when they come due: a request is
+  read late only when no worker has an idle connection or the reader thread
+  is behind (`kv_trace_read_waits`). Requests read and not yet due are held in
+  memory, beyond the 16,384 of the read-ahead: every request of a session
+  behind its trace time and, with `max_sessions`, every request of every
+  waiting session read so far, up to the whole trace. A pass over the whole trace at load
   counts each session's requests, so a session's last request is known.
 - **`idle_ttl`** applies unchanged: the server TTL is `idle_ttl / speedup`,
   and gaps are scaled by the same `speedup`.
 - **`del_dead`** applies. Its tracker enters requests as they are released,
   which within a session is trace order and across sessions depends on the
   server's timing, so which chunks are DELed can differ between runs. A
-  session's requests never overlap, so a session-end DEL follows the
-  session's last store.
+  session's requests do not overlap, so a session-end DEL follows the
+  session's last store, except after a failed request's SETs as described
+  under "Failures".
 - **Sub-agent sessions.** A FreeInference trace converted with
   `--subagent-sessions own` (the default) gives a sub-agent its own session,
-  and no request starts before an earlier one of its session ends, so this
-  release keeps the recorded order; use `own`. Under `root`, a parent and its
+  and on week 2026-06-28, the one week checked, no request starts before an
+  earlier one of its session ends, so this release keeps the recorded order;
+  use `own`. Under `root`, a parent and its
   sub-agents share a session id and are serialized together: a sub-agent
   request that overlapped its parent in the recording waits for it.
 

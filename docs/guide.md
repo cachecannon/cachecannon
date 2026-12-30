@@ -259,7 +259,10 @@ does not store a partial chunk.
 
 Rows are in timestamp order; kvtrace's writer and reader both enforce it. A
 reader thread streams the file during the run, at most 16,384 requests ahead
-of the replay, so memory does not grow with trace length. At startup the
+of the replay, so memory does not grow with trace length, except with
+`release = "session-sequential"`: there requests read and not yet due are held
+too, up to the whole trace when sessions run behind their trace time
+(`docs/reference.md`, "Reading"). At startup the
 replay reads the first request and the most chunks in any request (the
 footer's `kvtrace.max_chunks`, or a pass over the `chunks` column for a file
 without it), which sizes the send pool, and the reader thread starts filling
@@ -437,9 +440,12 @@ changes a chunk plus 35 of the 50 `switch` requests
 
 **The order.** One tracker, shared by every worker, counts per chunk the live
 sessions that have touched it. A request is entered as it is claimed, under
-one lock with taking it from the trace reader, so the tracker follows trace
-order whatever the connection count or the server's timing, and a run
-deletes the same candidates every time. The chunks of each group of DELs (a
+one lock with taking it from the trace reader, so with `release =
+"timestamp"` the tracker follows trace order whatever the connection count or
+the server's timing, and a run deletes the same candidates every time. With
+`release = "session-sequential"` a request is entered as it is released, which
+within a session is trace order and across sessions depends on the server's
+timing, so the candidates can differ between runs. The chunks of each group of DELs (a
 session's end, or one divergence) are decided once, just before the group's
 first `DEL` is sent, against the tracker at that moment.
 
