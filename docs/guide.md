@@ -450,32 +450,34 @@ first `DEL` is sent, against the tracker at that moment.
   or queued.
 - A session ends once its last request has been claimed and every one of its
   claimed requests has finished: SETs answered, or the store dropped at a
-  full `store_queue`. Its `DEL` goes on the connection that finished that
-  request (the lookup connection when it stores inline, has no SETs, or had
-  its store dropped; otherwise, with `store_connections`, the store
-  connection, and with `client = "vllm"`, the connection that answered the
-  last SET), before the request is counted finished. The request's store
-  time ends at its last SET's reply, before the `DEL`. Requests of one session that overlap delay it until the last is
+  full `store_queue`. A failed request counts as finished. Its `DEL` goes on
+  the connection that finished that request (the lookup connection when it
+  stores inline, has no SETs, or had its store dropped; otherwise, with
+  `store_connections`, the store connection, and with `client = "vllm"`, the
+  connection that answered the last SET), before the request is counted
+  finished. The request's store time ends at its last SET's reply, before the
+  `DEL`. Requests of one session that overlap delay it until the last is
   done.
 - When the previous request is still storing at a divergence (requests of a
   session overlapping, or its store queued), its SETs can reach the server
   after the `DEL`; they then stay. A store dropped at a full queue sent
   nothing for the `DEL` to remove.
-- No `DEL` removes a chunk that another live session, or a request of the
-  same session claimed after the previous one (at a divergence, the request
-  itself included), has touched by the time it is decided. A request claimed
-  after the decision can find the chunk, or store it, on another connection
-  before the `DEL` arrives; the `DEL` then removes it, and that request's
-  `GET` can come back nil.
+- A session-end `DEL` removes no chunk that a live session has touched by the
+  time it is decided. A divergence `DEL` removes no chunk that another live
+  session, or a request of its own session claimed after the previous one (the
+  request itself included), has touched by then. A request claimed after the
+  decision can find the chunk, or store it, on another connection before the
+  `DEL` arrives; the `DEL` then removes it, and that request's `GET` can come
+  back nil.
 
 DELs are pipelined, at most `connection.pipeline_depth` in flight, under the
 connection's request deadline. A DEL answered with an error counts in
 `kv_del_errors` and `request_errors` and does not fail the request; a send
 failure, a timeout or a closed connection fails the request and drops the
 connection. A request that fails and would have ended its session sends no
-session-end `DEL`; its objects count in `kv_dels_skipped`, as do those of
-a session-end pipeline that fails partway whose `DEL` was not yet sent. Closed loop
-(`speedup = 0`) is accepted: the order is trace order either way, but a
+session-end `DEL`; its objects count in `kv_dels_skipped`, as do those of a
+session-end pipeline that fails partway whose `DEL` was not yet sent. Closed
+loop (`speedup = 0`) is accepted: the order is trace order either way, but a
 session's requests then overlap more, and divergence DELs more often precede
 the previous request's SETs. Config load refuses `[resp] module = "largeobj"`
 and `protocol = "dma"`.

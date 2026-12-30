@@ -3340,6 +3340,71 @@ fn kv_replay_del_dead_failed_session_end_del_fails_the_request() {
     );
 }
 
+/// The DELs of a divergence pipeline that fails partway are not counted in
+/// `kv_dels_skipped`, which counts session-end DELs only. Request 2 diverges
+/// from request 1 and DELs chunks 2-6; the connection closes at the first,
+/// after 4 (`pipeline_depth`) were sent, and request 2 fails. Request 3 ends
+/// the session, so request 2's failure skips no session-end DEL.
+#[test]
+fn kv_replay_del_dead_failed_divergence_del_skips_nothing() {
+    common::kv::isolated(
+        "kv_replay_del_dead_failed_divergence_del_skips_nothing",
+        || {
+            let server = Server::with_hooks(Hooks {
+                close_on_del: Some(key(2, 0)),
+                ..Default::default()
+            });
+            let trace = [
+                session_request_at(1, 1, 0, &[1, 2, 3, 4, 5, 6]),
+                session_request_at(2, 1, 1500, &[1, 9]),
+                session_request_at(3, 1, 3000, &[1, 9, 10]),
+            ];
+            let rows = replay_on(
+                &server,
+                &trace,
+                "speedup = 1\nconnection.request_timeout = \"30s\"\n\
+                 del_dead = \"session-end+divergence\"",
+                2,
+            );
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 1);
+            assert_eq!(metrics::KV_DELS_DIVERGENCE.value(), 4);
+            assert_eq!(metrics::KV_DELS_SKIPPED.value(), 0);
+        },
+    );
+}
+
+/// A diverging request with no full chunk shares no prefix with the previous
+/// request, so all of the previous request's chunks are candidates: request
+/// 2 DELs chunks 1 and 2, and the session's end DELs them again.
+#[test]
+fn kv_replay_del_dead_divergence_without_a_full_chunk() {
+    common::kv::isolated_arms(
+        "kv_replay_del_dead_divergence_without_a_full_chunk",
+        &["inline", "vllm"],
+        |arm| {
+            let server = Server::default();
+            let trace = [
+                session_request(1, 1, &[1, 2]),
+                session_request(2, 1, &[]),
+            ];
+            let rows = replay_on(
+                &server,
+                &trace,
+                &format!("{}del_dead = \"session-end+divergence\"", store_arm(arm)),
+                2,
+            );
+            assert_eq!(rows.len(), 2, "{arm}: {rows:?}");
+            assert_eq!(metrics::KV_DELS_DIVERGENCE.value(), 2, "{arm}");
+            assert_eq!(
+                server.ops("DEL"),
+                [1, 2, 1, 2].map(|c| key(c, 0)).to_vec(),
+                "{arm}"
+            );
+        },
+    );
+}
+
 /// A failed request still counts toward its session's end. In `early`
 /// request 1, session 1's first, fails at its SET of chunk 2: session 1 ends
 /// with request 3 and DELs chunks 2 and 3 (session 2 holds 1). In `last`
@@ -3358,11 +3423,13 @@ fn kv_replay_del_dead_a_failed_request_releases_its_session() {
                 close_on_set: Some(key(bad, 0)),
                 ..Default::default()
             });
+            // 1.5 s apart, so that the sessions' DELs keep their order on a
+            // loaded host.
             let trace = [
                 session_request_at(1, 1, 0, &[1, 2]),
-                session_request_at(2, 2, 500, &[1, 7]),
-                session_request_at(3, 1, 1000, &[1, 2, 3]),
-                session_request_at(4, 2, 1500, &[1, 7, 8]),
+                session_request_at(2, 2, 1500, &[1, 7]),
+                session_request_at(3, 1, 3000, &[1, 2, 3]),
+                session_request_at(4, 2, 4500, &[1, 7, 8]),
             ];
             let rows = replay_on(
                 &server,

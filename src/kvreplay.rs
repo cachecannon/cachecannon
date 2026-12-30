@@ -95,7 +95,7 @@
 //! - Session end (`"session-end"`, and in `"session-end+divergence"`). Once a
 //!   session's last request has been claimed and every one of its claimed
 //!   requests has finished, its SETs answered or its store dropped at a full
-//!   `store_queue`, the session ends: it stops counting as a toucher of its
+//!   `store_queue` (a failed request counts as finished), the session ends: it stops counting as a toucher of its
 //!   chunks, and the chunks then touched by no live session are DELed, every
 //!   object on every storing rank, before the request is counted finished.
 //!   The DEL goes on the connection that finished the request: the one that
@@ -115,9 +115,10 @@
 //!   storing (overlapping requests, or a store queued for `store_connections`
 //!   or `client = "vllm"`), its SETs can reach the server after the DEL and
 //!   stay; a store dropped at a full queue was never sent.
-//! - Neither DEL removes a chunk that another live session, or a request of
-//!   the same session claimed after the previous one, has touched by the time
-//!   the DEL is decided. The chunks of a session's end, or of one divergence,
+//! - A session-end DEL removes no chunk that a live session has touched by the
+//!   time it is decided. A divergence DEL removes no chunk that another live
+//!   session, or a request of its own session claimed after the previous one
+//!   (the request itself included), has touched by then. The chunks of a session's end, or of one divergence,
 //!   are decided once, just before the first of their DELs is sent. A request
 //!   claimed after that can find a chunk, or store it, on another connection
 //!   before the DEL arrives; the DEL then removes it, and that request's GET
@@ -2866,8 +2867,8 @@ async fn store(
 /// `del_dead = "session-end+divergence"`: DEL the objects of the request's
 /// divergence candidates (`diverge`, from its claim) that no live session but
 /// its own, and no request of its session claimed after the previous one, has
-/// touched by now ([`DeadTracker::divergence_dels`]). Sent after the lookup, the load and any EXPIRE,
-/// and before the request's SETs are sent or queued.
+/// touched by now ([`DeadTracker::divergence_dels`]). Sent after the lookup,
+/// the load and any EXPIRE, and before the request's SETs are sent or queued.
 async fn divergence_del(
     client: &mut ringline_redis::Client,
     ctx: &KvConn<'_>,
@@ -2926,6 +2927,7 @@ async fn del_chunks(
     let n = ends.len();
     let depth = depth.max(1);
     let mut next = 0;
+    let mut sent = 0;
     let result = async {
         let mut done = 0;
         while done < n {
@@ -2943,6 +2945,7 @@ async fn del_chunks(
                 fired += 1;
             }
             flush(client, inflight, fired)?;
+            sent += fired as usize;
             metrics::KV_DELS.add(fired);
             if divergence {
                 metrics::KV_DELS_DIVERGENCE.add(fired);
@@ -2977,9 +2980,9 @@ async fn del_chunks(
     }
     .await;
     // A session-end pipeline that failed partway: the objects whose DEL was
-    // never fired are counted as the DELs of a failed request are.
+    // not sent are counted as the DELs of a failed request are.
     if result.is_err() && !divergence {
-        metrics::KV_DELS_SKIPPED.add((n - next) as u64);
+        metrics::KV_DELS_SKIPPED.add((n - sent) as u64);
     }
     result
 }
