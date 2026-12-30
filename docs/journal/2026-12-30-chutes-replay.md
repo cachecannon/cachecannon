@@ -13,9 +13,9 @@
 
 ## Problem
 
-CANNON has replayed coding-agent (FreeInference, 2026-12-27-freeinference-replay),
-tool-agent and API traces (Qwen-Bailian, 2026-12-21-kv-trace-sessions), but no
-human chat or roleplay traffic. The Chutes trace has it. It is published in
+The traces replayed in this journal so far are coding-agent, tool-agent and
+API traffic (2026-12-27-freeinference-replay, 2026-12-21-kv-trace-sessions),
+with no human chat or roleplay. The Chutes trace has it. It is published in
 PrefixSim's binary `lcp` format as `chutes.lcp.zst` in
 <https://huggingface.co/datasets/harvardMadsys/2026_prefixcache> (CC BY 4.0;
 the traces of arXiv 2609.28870). pelikan-io/cachesim#41 (e85f1d0) added
