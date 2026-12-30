@@ -3,7 +3,7 @@
 #   CALIBRATE=0|1   measure Valkey's bytes per key and write maxmem.auto
 #   RUNS="label:arm:maxmemory:duration_s ..."   arm 1 off, 2 session-end,
 #        3 session-end+divergence; maxmemory 0 (none), auto, or bytes
-# @@ANALYZE_PY@@ is replaced by analyze.py.
+# The analysis heredoc below is filled with analyze.py by gen_spec.
 set -uo pipefail
 J=/tmp/job
 mkdir -p $J/raw $J/conv $J/runs $J/bin $J/analysis
