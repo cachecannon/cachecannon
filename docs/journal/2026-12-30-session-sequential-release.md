@@ -96,8 +96,9 @@ previous request of its session finished. `docs/reference.md`,
    sub-agent has its own session id, and on week 2026-06-28 no request starts
    before an earlier one of its session ends (counted for this design from the
    converted trace's timestamps and recorded latencies; not re-measured here),
-   so this release keeps the recorded order. Only that week was checked. Under `root`, a parent and its sub-agents share an
-   id and are serialized together. The reference says to use `own`.
+   so this release keeps the recorded order. Only that week was checked.
+   Under `root`, a parent and its sub-agents share an id and are serialized
+   together. The reference says to use `own`.
 9. **One timer per worker.** The gate, shared by every worker, keeps released
    requests in a heap by due time. A worker's dispatcher takes the earliest
    due one when a connection of its is idle and otherwise sleeps until it is
@@ -140,9 +141,28 @@ five tests, and reverted it):
 | `kv_replay_session_sequential_speedup_scales_the_gap` | `speedup` divides the gap and a first request's timestamp | gap not divided by `speedup` (`gap-unscaled`): 2.30 s where under 1.6 s was required; `gap-from-start` fails it too (501 ms) |
 | `kv_replay_session_sequential_failed_request_does_not_stall_its_session` (closed at the SET inline, on a store connection, with `client = "vllm"`, and a SET timeout) | a failed request releases its session's next one and the run ends | no release from `fail_request` (`fail-no-release`): only request 2 finished, the run ran to `duration` |
 | `kv_replay_session_sequential_max_sessions_admits_in_trace_order` | with `max_sessions = 1`, a session starts only after the previous one's last store | `max_sessions` ignored in admission (`no-cap`): "session 2 started before session 1 ended" |
+| `kv_replay_session_sequential_requests_sharing_a_req_id_all_finish` (added after review) | requests without a `session_id` sharing a `req_id` all finish | a `Single` session ends at its first request (the pre-fix rule): 2 of 3 rows |
 
-Unit tests in `src/kvreplay/sessions.rs` pin the decode rule, admission order
-and a failure's release.
+Unit tests in `src/kvreplay/sessions.rs` pin the decode rule, admission order,
+a failure's release and, since review, the wakeup at a held request's trace
+time and requests sharing a `req_id` (see "Defects found in review"). A config
+test refuses negative, NaN and infinite `decode_tokens_per_sec`.
+
+## Test runs
+
+After the review fixes (f6f7d65), on the shared host with a debug build and
+`--features ringline/force-mio`: `cargo test --lib kvreplay` passed 21 of 21.
+`cargo test --test kv_replay -- --test-threads=1` passed 72 of 75 at a load
+average of 140-160. The three that failed are timestamp-release tests with
+wall-clock bounds: `kv_replay_open_loop_follows_the_trace_clock` (request 1
+started 179 ms late, against a 50 ms bound),
+`kv_replay_read_error_after_the_start_fails_the_run_after_the_rows_before_it`
+and `kv_replay_streams_a_trace_longer_than_the_read_ahead` (both "ran to
+duration", 31-35 s against the 30 s bound). Each failed again alone at a load
+average of 140-160. Each passed alone on the base commit 1e0ab04 at a load
+average of 110-117, and then on f6f7d65 at 114-117. The timestamp path is
+unchanged by this round, which adds one comment in `src/kvreplay.rs`. So these
+failures follow host load, not the change.
 
 ## Replay against Valkey
 
