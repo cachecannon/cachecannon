@@ -3384,10 +3384,7 @@ fn kv_replay_del_dead_divergence_without_a_full_chunk() {
         &["inline", "vllm"],
         |arm| {
             let server = Server::default();
-            let trace = [
-                session_request(1, 1, &[1, 2]),
-                session_request(2, 1, &[]),
-            ];
+            let trace = [session_request(1, 1, &[1, 2]), session_request(2, 1, &[])];
             let rows = replay_on(
                 &server,
                 &trace,
