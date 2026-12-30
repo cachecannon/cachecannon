@@ -225,6 +225,17 @@ impl OutputFormatter for VerboseFormatter {
                     );
                 }
             }
+            if kv.del_dead_on() {
+                tracing::info!(
+                    "kv_replay del_dead={}: dels={} divergence={} removed={} errors={} skipped={}",
+                    kv.del_dead,
+                    kv.dels,
+                    kv.dels_divergence,
+                    kv.dels_removed,
+                    kv.del_errors,
+                    kv.dels_skipped
+                );
+            }
             if !kv.closed_loop {
                 rows.push(("schedule_lag", &kv.schedule_lag));
             }

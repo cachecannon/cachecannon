@@ -331,6 +331,52 @@ pub static KV_STORES_DROPPED: Counter = Counter::new(&KV, kv::STORES_DROPPED);
 )]
 pub static KV_STORE_QUEUE_DEPTH: ShardedGauge = ShardedGauge::new();
 
+// `del_dead` counters, in a group of their own: `KV` is full.
+static KV_DEL: CounterGroup = CounterGroup::new();
+
+/// Counter slot indices for KV replay `del_dead` metrics.
+pub mod kv_del {
+    pub const SENT: usize = 0;
+    pub const DIVERGENCE: usize = 1;
+    pub const REMOVED: usize = 2;
+    pub const ERRORS: usize = 3;
+    pub const SKIPPED: usize = 4;
+}
+
+#[metric(
+    name = "kv_dels",
+    description = "KV replay with del_dead: DELs sent, one per object, at session end and at a \
+                   divergence"
+)]
+pub static KV_DELS: Counter = Counter::new(&KV_DEL, kv_del::SENT);
+
+#[metric(
+    name = "kv_dels_divergence",
+    description = "KV replay with del_dead: DELs sent at a divergence (included in kv_dels)"
+)]
+pub static KV_DELS_DIVERGENCE: Counter = Counter::new(&KV_DEL, kv_del::DIVERGENCE);
+
+#[metric(
+    name = "kv_dels_removed",
+    description = "KV replay with del_dead: objects the DELs removed (the sum of their integer \
+                   replies)"
+)]
+pub static KV_DELS_REMOVED: Counter = Counter::new(&KV_DEL, kv_del::REMOVED);
+
+#[metric(
+    name = "kv_del_errors",
+    description = "KV replay with del_dead: DELs answered with an error or a reply that is not \
+                   an integer"
+)]
+pub static KV_DEL_ERRORS: Counter = Counter::new(&KV_DEL, kv_del::ERRORS);
+
+#[metric(
+    name = "kv_dels_skipped",
+    description = "KV replay with del_dead: DELs of a session end not sent because the request \
+                   that ended the session failed, one per object"
+)]
+pub static KV_DELS_SKIPPED: Counter = Counter::new(&KV_DEL, kv_del::SKIPPED);
+
 // ── Object trace replay metrics ──────────────────────────────────────────
 //
 // `[workload.trace_replay]`. The GETs, SETs and DELs the rows send are also

@@ -2,8 +2,9 @@
 
 - **Opened:** 2026-12-29
 - **Status:** CLOSED. GO by the rule set before the run, on one cell, for
-  proposing a `kv_replay` option; the option is not started. Under exact LRU
-  the DEL loses at every capacity on both weeks. Under a model of Valkey's
+  proposing a `kv_replay` option; the option is recorded in Decision 2 of
+  [2026-12-21-kv-trace-sessions.md](2026-12-21-kv-trace-sessions.md). Under
+  exact LRU the DEL loses at every capacity on both weeks. Under a model of Valkey's
   sampled eviction, session-end plus mutation DEL gains +4.491 pp of chunk hit
   ratio at 1% of the distinct chunks of week 2026-06-07 (20 seeds, SE 0.046).
   On week 2026-06-28 neither DEL arm reaches 1 pp at 1% or above. No server

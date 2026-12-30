@@ -411,6 +411,83 @@ row, and its stores are not sent. `EXPIRE` commands count in `requests_sent`,
 `responses_received`, `bytes_tx` and `bytes_rx`, and not in `kv_exists_count`
 (`exists` in the `kv_replay` results).
 
+### Deleting dead chunks (`del_dead`)
+
+An agent harness knows when a context is finished with, and could delete its
+chunks rather than leave them to eviction. `del_dead` replays that:
+
+- `"session-end"`: when a session has ended, `DEL` every object of the chunks
+  it touched that no live session has touched.
+- `"session-end+divergence"`: also, when a request does not extend every
+  chunk of its session's previous request (a context mutation, a switch, or
+  any request whose last chunk changed), `DEL` the previous request's chunks
+  past the prefix the two share that no other live session has touched and
+  no request of the session claimed since holds. A chunk the request itself
+  holds again is left alone.
+
+A session is live from its first request to its last in the trace. Version 1
+kvtrace files carry `session_id` and the chunks, not the step or the
+transition, so both events are derived: the last request of a session is
+found by a scan of the trace at load, and a divergence by comparing a
+request's chunks with its session's previous request's. A trace with a
+request that has no `session_id`, and a version 2 trace, are refused. On
+FreeInference week 2026-06-07 the derived divergence is every `mutation` that
+changes a chunk plus 35 of the 50 `switch` requests
+(`docs/journal/2026-12-21-kv-trace-sessions.md`, Decision 2).
+
+**The order.** One tracker, shared by every worker, counts per chunk the live
+sessions that have touched it. A request is entered as it is claimed, under
+one lock with taking it from the trace reader, so the tracker follows trace
+order whatever the connection count or the server's timing, and a run
+deletes the same candidates every time. The chunks of each group of DELs (a
+session's end, or one divergence) are decided once, just before the group's
+first `DEL` is sent, against the tracker at that moment.
+
+**On the server.**
+
+- The divergence `DEL` goes on the request's lookup connection after the
+  lookup, the load and any `EXPIRE`, and before the request's SETs are sent
+  or queued.
+- A session ends once its last request has been claimed and every one of its
+  claimed requests has finished: SETs answered, or the store dropped at a
+  full `store_queue` (a failed request counts as finished). The session's
+  `DEL` goes on the connection that finished the last of them (the lookup
+  connection when it stores inline, has no SETs, or had its store dropped;
+  otherwise, with `store_connections`, the store connection, and with
+  `client = "vllm"`, the connection that answered the last SET), before that
+  request is counted finished. If the last of them fails before the first
+  session-end `DEL` is sent, none is sent. The request's store time ends at
+  its last SET's reply, before the `DEL`. Requests of one session that
+  overlap delay it until the last is done.
+- When the previous request is still storing at a divergence (requests of a
+  session overlapping, or its store queued), its SETs can reach the server
+  after the `DEL`; they then stay. A store dropped at a full queue sent
+  nothing for the `DEL` to remove.
+- A session-end `DEL` removes no chunk that a live session has touched by the
+  time it is decided. A divergence `DEL` removes no chunk that another live
+  session, or a request of its own session claimed after the previous one (the
+  request itself included), has touched by then. A request claimed after the
+  decision can find the chunk, or store it, on another connection before the
+  `DEL` arrives; the `DEL` then removes it, and that request's `GET` can come
+  back nil.
+
+DELs are pipelined, at most `connection.pipeline_depth` in flight, under the
+connection's request deadline. A DEL answered with an error counts in
+`kv_del_errors` and `request_errors` and does not fail the request; a send
+failure, a timeout or a closed connection fails the request and drops the
+connection. A request that fails and would have ended its session sends no
+session-end `DEL`; its objects count in `kv_dels_skipped`, as do those of a
+session-end pipeline that fails partway whose `DEL` was not yet sent. Closed
+loop (`speedup = 0`) is accepted: the order is trace order either way, but a
+session's requests then overlap more, and divergence DELs more often precede
+the previous request's SETs. Config load refuses `[resp] module = "largeobj"`
+and `protocol = "dma"`.
+
+The results gain a `del_dead` object; the `kv_dels*` and `kv_del_errors`
+counters are in `/metrics` and the parquet snapshot. With no `maxmemory`, a
+replay of a whole trace with `"session-end"` should leave no key: every
+session ends, and every chunk is then touched by no live session.
+
 ### Token accounting
 
 For a request with `input_tokens` prompt tokens whose first `h` chunks of

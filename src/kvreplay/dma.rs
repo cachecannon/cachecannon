@@ -21,8 +21,8 @@
 //! `protocol = "dma"` workload does, not RESP framing.
 
 use super::{
-    Failure, KvConn, Loaded, Loading, Scratch, Storing, TaskTransport, dispatcher, drive_lookup,
-    drive_tasks,
+    Failure, KvConn, KvReplay, Loaded, Loading, Scratch, Storing, TaskTransport, dispatcher,
+    drive_lookup, drive_tasks,
 };
 use crate::client::{RequestResult, RequestType};
 use crate::dma::{DmaClient, DmaClientError, source_window};
@@ -179,6 +179,19 @@ impl TaskTransport for DmaKv<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Config load refuses `del_dead` with `protocol = "dma"`, so no DMA
+    /// connection is asked for a DEL.
+    async fn del_chunks(
+        &mut self,
+        _kv: &KvReplay,
+        _inflight: &mut InFlight,
+        _chunks: &[u64],
+        _depth: usize,
+    ) -> Result<(), Failure> {
+        tracing::error!("kv replay: del_dead over protocol = \"dma\" is refused at config load");
+        Err(Failure::Request)
     }
 }
 

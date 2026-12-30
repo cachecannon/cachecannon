@@ -219,6 +219,20 @@ struct KvReplayOutput {
     /// With queued stores only.
     #[serde(skip_serializing_if = "Option::is_none")]
     store_queue: Option<LatencyOutput>,
+    /// With `del_dead` on only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    del_dead: Option<KvDelOutput>,
+}
+
+/// `del_dead` counters in the result line.
+#[derive(Serialize)]
+struct KvDelOutput {
+    mode: &'static str,
+    dels: u64,
+    dels_divergence: u64,
+    dels_removed: u64,
+    del_errors: u64,
+    dels_skipped: u64,
 }
 
 impl LatencyOutput {
@@ -270,6 +284,14 @@ impl KvReplayOutput {
             store_queue: kv
                 .stores_queued()
                 .then(|| LatencyOutput::from_stats(kv.stores, &kv.store_queue_time)),
+            del_dead: kv.del_dead_on().then_some(KvDelOutput {
+                mode: kv.del_dead,
+                dels: kv.dels,
+                dels_divergence: kv.dels_divergence,
+                dels_removed: kv.dels_removed,
+                del_errors: kv.del_errors,
+                dels_skipped: kv.dels_skipped,
+            }),
         }
     }
 }
@@ -637,6 +659,12 @@ mod tests {
             store_connections: 0,
             load_connections: 0,
             stores_dropped: 0,
+            del_dead: "off",
+            dels: 0,
+            dels_divergence: 0,
+            dels_removed: 0,
+            del_errors: 0,
+            dels_skipped: 0,
             store_queue_time: LatencyStats::default(),
             ready_time: LatencyStats::default(),
         };
@@ -653,6 +681,18 @@ mod tests {
         assert!(out.schedule_lag.is_none(), "closed loop has no lag");
         assert_eq!(out.ready.count, 3);
         assert!(out.store_queue.is_none() && out.stores_dropped.is_none());
+        assert!(out.del_dead.is_none(), "del_dead off has no del counters");
+        let out = KvReplayOutput::new(&KvReplayResults {
+            del_dead: "session-end",
+            dels: 6,
+            dels_removed: 4,
+            ..kv.clone()
+        });
+        let del = out.del_dead.expect("del_dead on reports its counters");
+        assert_eq!(
+            (del.mode, del.dels, del.dels_removed),
+            ("session-end", 6, 4)
+        );
         let out = KvReplayOutput::new(&KvReplayResults {
             store_connections: 1,
             stores_dropped: 2,

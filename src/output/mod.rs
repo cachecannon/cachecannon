@@ -308,6 +308,16 @@ pub struct KvReplayResults {
     pub load_connections: usize,
     /// Stores dropped whole at a full store queue.
     pub stores_dropped: u64,
+    /// `del_dead`: `"off"`, `"session-end"` or `"session-end+divergence"`.
+    pub del_dead: &'static str,
+    /// DELs sent, one per object; those at a divergence; objects they
+    /// removed; DELs answered with an error; session-end DELs not sent
+    /// because the request that ended the session failed.
+    pub dels: u64,
+    pub dels_divergence: u64,
+    pub dels_removed: u64,
+    pub del_errors: u64,
+    pub dels_skipped: u64,
     /// With queued stores: store queued to its first SET sent; `stores`
     /// samples.
     pub store_queue_time: LatencyStats,
@@ -322,6 +332,11 @@ impl KvReplayResults {
     /// `store_connections` or `client = "vllm"`.
     pub fn stores_queued(&self) -> bool {
         self.store_connections + self.load_connections > 0
+    }
+
+    /// `del_dead` is on.
+    pub fn del_dead_on(&self) -> bool {
+        self.del_dead != "off"
     }
 
     /// Cached tokens over input tokens (0.0-1.0).
