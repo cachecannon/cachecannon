@@ -2,7 +2,7 @@
 
 - **Opened:** 2026-12-30
 - **Status:** CLOSED. Descriptive, plus one refutable prediction, not refuted.
-  No Bailian, FreeInference or LMCache agentic trace matches the production
+  No Bailian, FreeInference or LMCache agentic SWE-bench trace matches the production
   trace of arXiv 2609.34432 on both the median requests per session (2) and
   the top-10% request share (67.9%). The +4.491 pp gain of
   [2026-12-29-session-end-del.md](2026-12-29-session-end-del.md) at 508 chunks
@@ -24,7 +24,7 @@
 
 ## Method
 
-Offline, on the shared 32-core worker host (load average 250–350), every run
+Offline, on a shared 32-core host (load average 250–350), every run
 under `nice -n 10`.
 
 - **Traces.**
@@ -81,11 +81,9 @@ under `nice -n 10`.
   | Bailian thinking | | 9,612 | |
   | LMCache SWE-bench | 23,356 | 665 | 2,259,206 full chunks, 64,387 distinct |
 
-- The concentration shares measured in the review of the paper's reading
-  doc are reproduced with the round-half-up rule: top-10% 45.8 / 55.7 /
-  60.0% and top-5% 33.1 / 39.3 / 42.2% for 06-07, 06-28 top-level and 06-28
-  with subagents kept. No other rule among floor, ceil and round reproduces
-  all six.
+- The top k% is rounded half up. The rule matters little: with floor, the
+  06-28 top-level top-5% share is 38.5% instead of 39.3%; with ceil, its
+  top-10% share is 56.3% instead of 55.7%.
 - A second run of `loo` with the same binary reproduced `loo-w0607.csv` byte
   for byte.
 
@@ -126,6 +124,8 @@ The largest drops at 508 chunks, by session index (order of first appearance):
 | 23 | 20 | 9,406 | −0.120 ± 0.073 |
 | 12 | 431 | 195,132 | −0.108 ± 0.073 |
 
+Only session 59's drop is beyond 3 SE.
+
 Subsets at 508 chunks:
 
 | subset | touches | distinct | arm 1 | arm 3 | gain |
@@ -145,35 +145,46 @@ Prediction 2 is **not refuted**. No removal lowers the gain by more than
     no session on 06-07 has fewer than 4 requests, and its P95 is 3.6–5.4 times
     the paper's.
   - LMCache SWE-bench is the least concentrated of all. Its P95, P99 and
-    maximum are all 50, which suggests the dataset caps sessions at 50
-    requests (inferred).
-- The session-end DEL gain on 06-07 is spread over the sessions.
-  - The spread of the leave-out effects (sd 0.094 pp at 508 chunks) is
-    somewhat above their SE of about 0.065, so single sessions do move the
-    gain, by up to about 0.3 pp.
+    maximum are all 50, because the dataset caps sessions at 50 turns; it
+    also keeps only sessions of at least 5 turns (its README), so it cannot
+    show short sessions.
+- The session-end DEL gain on 06-07 does not depend on any single session.
+  Leaving out one at a time does not test whether it depends on a few.
+  - The leave-out gains have an sd of 0.094 pp, against an SE of 0.049 pp for
+    one leave-out's gain, so single sessions do move the gain, by up to about
+    0.3 pp. Every effect subtracts the same 20-seed all-sessions gain, so that
+    gain's error (SE 0.046) shifts all 80 together; their mean is +0.050 pp.
   - Both halves of the week gain on their own: the 8 heaviest sessions by
     +5.217 pp and the other 72 by +3.580 pp. Those two numbers do not split
     the +4.491. Each subset puts a different pressure on 508 chunks: they are
     4.0% and 1.3% of the subsets' distinct chunks.
 - At 1% of the remaining distinct chunks, the mean effect is +0.154 pp, and
   24 of 80 leave-outs are beyond 3 SE. This variant changes the capacity as
-  well as the sessions. On a curve that is steep around 508 chunks, a smaller
-  capacity per leave-out plausibly explains the upward shift (inferred, not
-  separated).
+  well as the sessions. With all
+  sessions kept, the gain itself rises as the capacity shrinks: +4.878 ± 0.040
+  pp at 483 chunks, +4.751 ± 0.037 at 495 and +4.608 ± 0.036 at 502
+  (`ONLY=full SEEDS=40 FIXED_CAP=<chunks> ./loo`). So a smaller capacity per
+  leave-out plausibly explains the upward shift (inferred, not separated).
 
 ## Reopen condition
 
-Reopen the attribution question if the server measurement of the DEL at
-508 chunks of 06-07 disagrees with the model by more than the leave-out
-spread (about 0.3 pp). Reopen the comparison when the paper's sanitized traces
+Reopen the attribution question if a server measurement at 508 chunks of
+06-07 disagrees with the model run at the same DEL rule, `speedup` and key
+sampling (Valkey samples by hash bucket) by more than both runs' noise, and
+the disagreement is concentrated in a few sessions. Reopen the comparison when the paper's sanitized traces
 are released.
 
 ## Reproduce
 
-With `$A` = `docs/journal/assets/2026-12-30-session-skew`, `$D` =
-`docs/journal/assets/2026-12-29-session-end-del`, `$J` a scratch directory
-holding the `.dsim` files from `$D`'s Reproduce section, and `$C` a
-pelikan-io/cachesim checkout at c759bc6:
+With these absolute paths:
+
+- `$A`: this repository's `docs/journal/assets/2026-12-30-session-skew`;
+- `$D`: its `docs/journal/assets/2026-12-29-session-end-del`;
+- `$J`: a scratch directory holding the `.dsim` files that `$D`'s Reproduce
+  section writes to its `prep/`;
+- `$C`: a pelikan-io/cachesim checkout at c759bc6;
+
+and a `python3` with numpy and pyarrow, for example the venv of that section:
 
 ```sh
 cd $C && cargo build --release -p cachesim-rs; CS=$C/target/release/cachesim
@@ -181,9 +192,13 @@ for f in coder thinking traceA; do
   curl -sSfL -o $J/qwen_${f}.jsonl https://media.githubusercontent.com/media/alibaba-edu/qwen-bailian-usagetraces-anon/main/qwen_${f}_blksz_16.jsonl
   $CS convert -f bailian -i $J/qwen_${f}.jsonl -o $J/bailian-$f.parquet
 done
-# LMCache: the five data/*.parquet at 6e043b9e…, Qwen3-14B tokenizer at 40c06982…
-$CS convert -f lmcache-agentic -i lmc/data -o $J/swebench.parquet --source swebench --chunk-tokens 256 \
-  --tokenizer qwen/tokenizer.json --tokenizer-name Qwen/Qwen3-14B \
+L=https://huggingface.co/datasets/sammshen/lmcache-agentic-traces/resolve/6e043b9e89865df3aec19fd5679286b683bfd70e
+Q=https://huggingface.co/Qwen/Qwen3-14B/resolve/40c069824f4251a91eefaf281ebe4c544efd3e18
+mkdir -p $J/lmc/data $J/qwen   # 2.4 GB
+for i in 0 1 2 3 4; do curl -sSfL -o $J/lmc/data/train-0000$i-of-00005.parquet $L/data/train-0000$i-of-00005.parquet; done
+for f in tokenizer.json tokenizer_config.json; do curl -sSfL -o $J/qwen/$f $Q/$f; done
+$CS convert -f lmcache-agentic -i $J/lmc/data -o $J/swebench.parquet --source swebench --chunk-tokens 256 \
+  --tokenizer $J/qwen/tokenizer.json --tokenizer-name Qwen/Qwen3-14B \
   --tokenizer-revision 40c069824f4251a91eefaf281ebe4c544efd3e18
 cd $J; python3 -I $A/stats.py w0607=w0607.dsim w0628=w0628.dsim w0628all=w0628all.dsim \
   coder=bailian-coder.parquet thinking=bailian-thinking.parquet traceA=bailian-traceA.parquet \
