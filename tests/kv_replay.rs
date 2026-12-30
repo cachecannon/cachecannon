@@ -3263,10 +3263,7 @@ fn kv_replay_del_dead_divergence_leaves_the_requests_own_chunks() {
             let rows = replay_on(
                 &server,
                 &trace,
-                &format!(
-                    "{}del_dead = \"session-end+divergence\"",
-                    store_arm(arm)
-                ),
+                &format!("{}del_dead = \"session-end+divergence\"", store_arm(arm)),
                 2,
             );
             assert_eq!(rows.len(), 2, "{rows:?}");
@@ -3276,7 +3273,10 @@ fn kv_replay_del_dead_divergence_leaves_the_requests_own_chunks() {
                 "{arm}"
             );
             assert_eq!(metrics::KV_DELS_DIVERGENCE.value(), 1, "{arm}");
-            assert!(log_pos(&server, "DEL", 2) < log_pos(&server, "SET", 9), "{arm}");
+            assert!(
+                log_pos(&server, "DEL", 2) < log_pos(&server, "SET", 9),
+                "{arm}"
+            );
         },
     );
 }
@@ -3284,24 +3284,30 @@ fn kv_replay_del_dead_divergence_leaves_the_requests_own_chunks() {
 /// A DEL answered with an error is counted and does not fail the request.
 #[test]
 fn kv_replay_del_dead_error_reply_does_not_fail_the_request() {
-    common::kv::isolated("kv_replay_del_dead_error_reply_does_not_fail_the_request", || {
-        let server = Server::with_hooks(Hooks {
-            error_on_del: Some(key(1, 0)),
-            ..Default::default()
-        });
-        let rows = replay(
-            &server,
-            &[session_request(1, 1, &[1, 2])],
-            r#"del_dead = "session-end""#,
-        );
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(metrics::KV_DELS.value(), 2);
-        assert_eq!(metrics::KV_DELS_REMOVED.value(), 1);
-        assert_eq!(metrics::KV_DEL_ERRORS.value(), 1);
-        assert_eq!(metrics::REQUEST_ERRORS.value(), 1);
-        assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
-        assert_eq!(server.value_len(&key(1, 0)), Some(4 * CHUNK_TOKENS as usize));
-    });
+    common::kv::isolated(
+        "kv_replay_del_dead_error_reply_does_not_fail_the_request",
+        || {
+            let server = Server::with_hooks(Hooks {
+                error_on_del: Some(key(1, 0)),
+                ..Default::default()
+            });
+            let rows = replay(
+                &server,
+                &[session_request(1, 1, &[1, 2])],
+                r#"del_dead = "session-end""#,
+            );
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(metrics::KV_DELS.value(), 2);
+            assert_eq!(metrics::KV_DELS_REMOVED.value(), 1);
+            assert_eq!(metrics::KV_DEL_ERRORS.value(), 1);
+            assert_eq!(metrics::REQUEST_ERRORS.value(), 1);
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+            assert_eq!(
+                server.value_len(&key(1, 0)),
+                Some(4 * CHUNK_TOKENS as usize)
+            );
+        },
+    );
 }
 
 /// A session-end DEL pipeline whose connection closes at its first DEL fails
