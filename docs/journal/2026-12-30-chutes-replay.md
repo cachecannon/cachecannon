@@ -1,7 +1,15 @@
 # Replaying one day of the Chutes prefix-cache trace with `kv_replay`
 
 - **Opened:** 2026-12-30
-- **Status:** OPEN — prediction written, replay not yet run.
+- **Status:** CLOSED. cachecannon depends on `kvtrace` and `cachetrace` at
+  cachesim e85f1d0, which adds `cachesim convert -f lcp`. Day 30 of the Chutes
+  trace converts to 8,274 requests and 60,907 distinct chunks with 0 chaining
+  violations, and its replay against Valkey completes with 0 failed requests,
+  one key per distinct chunk, and cached tokens 19,968 below an unbounded
+  in-order bound, which is 256 × the 78 SETs that wrote an existing key. One
+  request is 256 tokens above its own bound: open-loop lag ran it after a
+  later request with the same prompt, so the per-request half of the third
+  prediction fails.
 
 ## Problem
 
@@ -127,7 +135,86 @@ so 1,200 s (20 minutes) of wall time.
 
 ### Result
 
-(to fill)
+One run, 16:00:54 to 16:21:08 UTC on 2026-12-30 (the wall-clock date of the
+run, not of the trace). The release binary was built at 7e0683f.
+
+**Launch.** On this host `io_uring_setup` failed intermittently with `ENOMEM`
+for ringline's 4,096-entry rings (65,536 CQEs, `IORING_SETUP_SQE128 |
+IORING_SETUP_CQE32`): the run's first 11 launches failed in ring setup, before
+any trace request was sent, and the 12th started. It is a host condition, not
+a cachecannon or setting one: a standalone `io_uring_setup` with the same
+flags from Python failed at a rate that varied from minute to minute, and
+succeeded with a soft `RLIMIT_MEMLOCK` of 0, so the kernel does not charge
+rings to the locked-memory limit (ringline's own probe agreed: its error named
+no `RLIMIT_MEMLOCK` cause). Valkey was flushed and its statistics reset before
+each launch. An earlier launch that did start was discarded, not reported:
+a second retry loop flushed Valkey under it.
+
+| | prediction or bound | measured |
+|---|---|---|
+| requests (failed) | 8,274 (0) | 8,274 (0) |
+| input tokens | 66,996,931 | 66,996,931 |
+| cached tokens | ≤ 50,445,301 (75.29%) | 50,425,333 (75.27%) |
+| new tokens | ≥ 16,551,630 | 16,571,598 |
+| Valkey keys (`DBSIZE`) | 60,907 | 60,907 |
+| EXISTS / GET / SET | 257,959 / 197,052 / 60,907 (in order) | 257,959 / 196,974 / 60,985 |
+| requests below their own bound; above | —; 0 | 8; 1 |
+| full hits; chunk-0 misses | 11; 3,067 | 11; 3,067 |
+
+`assets/2026-12-30-chutes-replay/compare.py` joins `requests_out` with the
+bound script's per-request output on `req_id`: every request appears once,
+with the trace's `input_tokens` and chunk count. Every key matched `kv:` plus
+16 hex digits with the low 16 bits zero. Valkey 8.1.13 reported 0 evicted and
+0 expired keys, `keyspace_misses` 60,985 (equal to the SETs, as `set-from-miss`
+stores exactly the chunks its lookup missed), 0 rejected or failed calls, and
+301.78 MiB used, about 5.2 KB per key (the estimate of 250 MiB was low).
+`kv_requests_failed`, `request_errors`, `request_timeouts`, `kv_get_nil`,
+`kv_stores_dropped`, `connections_failed` and the `disconnects_*` counters
+were 0, as were ringline's `sqe_submit_failures`, `push_retry_waits`,
+`cq_overflow` and `cqe_dropped`. ringline's `pool` group
+(`send_exhausted`, `standalone_tasks_exhausted`) is not among the metrics this
+build records. The maximum schedule lag was 1,081 ms; 198 requests started
+more than 100 ms late. The host's 1-minute load average was between about 100
+and 200 on 32 cores during the effort.
+
+### Verdicts
+
+1. **0 failed requests: holds.** 8,274 of 8,274 requests completed, with the
+   counters above at 0.
+2. **`DBSIZE` equals the distinct chunks: holds.** 60,907 keys.
+3. **Cached tokens at or below the bound for every request, and the
+   shortfall equals 256 × the SETs that wrote an existing key: fails in its
+   first half, holds in its second.** The total shortfall is 50,445,301 −
+   50,425,333 = 19,968 tokens = 78 × 256, and 60,985 SETs for 60,907 keys is
+   78 SETs that wrote an existing key. But request 2655 cached 105 chunks
+   where its bound is 104, 256 tokens above it, and request 2656 cached 104
+   where its bound is 105.
+
+   **Cause.** Requests 2655 and 2656 both have 27,110 input tokens and 105
+   chunks, and arrive 1.392 s apart in trace time (19.3 ms at `speedup = 72`).
+   In trace order 2655 misses only its last chunk and stores it, and 2656 then
+   hits all 105, so the two prompts share all 105 chunks. In the replay 2655
+   started 37.0 ms late and 2656 1.3 ms late, so 2656 started about 16 ms
+   before 2655, missed the last chunk and stored it, and 2655's lookup then
+   found it; 2656 finished first in `requests_out`. The two swap one chunk
+   and the SET count is unchanged. The in-order bound assumes requests look
+   up in trace order; open loop under schedule lag does not guarantee it, so
+   the bound holds for the total but not for every request. The per-request
+   half of the prediction was wrong for an open-loop replay with lag, not the
+   replay.
+
+   The other seven requests below their bound lack 78 chunks in all, and sent
+   78 SETs more than their in-order misses (request 3690, for example, loaded
+   12 of 61 chunks against a bound of 60, and sent 49 SETs where the bound
+   misses 1). That fits the mechanism of the 2026-12-27 entry: a request whose
+   lookup ran before an earlier request's stores of the same chunks were
+   answered misses them and stores them again. Which requests overlapped was
+   not checked chunk by chunk.
+
+This is a functional check at 4 KiB objects with no capacity limit. Object
+size does not change which chunks hit when nothing is evicted, and the
+latency and throughput figures of the run were not examined (CLAUDE.md,
+"Before trusting a measurement").
 
 ## What this does not show
 
