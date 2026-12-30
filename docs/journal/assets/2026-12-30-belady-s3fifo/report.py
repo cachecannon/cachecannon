@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controls, tables and prediction verdicts for belady-sim output.
 
-usage: report.py <grid.csv> <shifts.csv> <cannon163-results.csv> > report.md
+usage: report.py <grid.csv> <shifts.csv> <kv-revisit-admission-results.csv> > report.md
 
 Prints CONTROL PASS/FAIL lines and the verdicts to stderr as well, and exits
 1 if any control fails. Standard library only.
@@ -13,7 +13,7 @@ ARMS = ["lru-h2t", "lru-t2h", "s3fifo", "gate-only", "belady"]
 CAPS = ["1024", "0.5%", "1%", "2%", "5%", "unbounded"]
 TRACES = ["traceB", "traceA", "coder", "thinking", "w0628", "w0607"]
 # kv-revisit-admission (2026-12-29) trace names -> this run's
-C163 = {"traceB": "traceB", "traceA": "traceA", "coder": "coder", "thinking": "thinking",
+REVISIT_TRACE = {"traceB": "traceB", "traceA": "traceA", "coder": "coder", "thinking": "thinking",
         "freeinference": "w0628"}
 # session-end-del (2026-12-29) exact-LRU table (week 2026-06-07, arm 1) and the reviewer's
 # earlier tail-to-head probe, chunk hit %, 3 decimals.
@@ -37,14 +37,14 @@ def control(ok, msg):
 
 
 def main():
-    grid_path, shifts_path, c163_path = sys.argv[1:4]
+    grid_path, shifts_path, revisit_path = sys.argv[1:4]
     g = {}
     for r in csv.DictReader(open(grid_path)):
         g[(r["trace"], r["arm"], r["cap_label"])] = r
     shifts = list(csv.DictReader(open(shifts_path)))
-    c163 = {}
-    for r in csv.DictReader(open(c163_path)):
-        c163[(r["trace"], r["arm"], r["cap_label"])] = r
+    revisit = {}
+    for r in csv.DictReader(open(revisit_path)):
+        revisit[(r["trace"], r["arm"], r["cap_label"])] = r
 
     def hit(t, a, c):
         return int(g[(t, a, c)]["hit_chunks"])
@@ -55,20 +55,20 @@ def main():
 
     lines = []
     # 1. lru-h2t and gate-only against the kv-revisit-admission results.
-    for (t, a, c), r in sorted(c163.items()):
-        if t not in C163 or c not in CAPS:
+    for (t, a, c), r in sorted(revisit.items()):
+        if t not in REVISIT_TRACE or c not in CAPS:
             continue
-        mine = C163[t]
-        h163 = int(r["touches"]) - int(r["missed_chunks"])
+        mine = REVISIT_TRACE[t]
+        revisit_hits = int(r["touches"]) - int(r["missed_chunks"])
         if a == "admit-all":
-            lines.append(control(hit(mine, "lru-h2t", c) == h163,
-                                 f"lru-h2t {mine} {c}: {hit(mine, 'lru-h2t', c)} vs kv-revisit-admission admit-all {h163}"))
+            lines.append(control(hit(mine, "lru-h2t", c) == revisit_hits,
+                                 f"lru-h2t {mine} {c}: {hit(mine, 'lru-h2t', c)} vs kv-revisit-admission admit-all {revisit_hits}"))
         if a == "diag-gated-suppress-all":
-            ok = hit(mine, "gate-only", c) == h163 and \
+            ok = hit(mine, "gate-only", c) == revisit_hits and \
                 int(g[(mine, "gate-only", c)]["stored"]) == int(r["stored_chunks"])
             lines.append(control(ok, f"gate-only {mine} {c}: {hit(mine, 'gate-only', c)} hit, "
                                      f"{g[(mine, 'gate-only', c)]['stored']} stored vs kv-revisit-admission "
-                                     f"diag-gated-suppress-all {h163}, {r['stored_chunks']}"))
+                                     f"diag-gated-suppress-all {revisit_hits}, {r['stored_chunks']}"))
     # 2. Week 06-07.
     for c, v in W0607_H2T.items():
         lines.append(control(round(pct("w0607", "lru-h2t", c), 3) == v,

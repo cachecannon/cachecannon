@@ -5,20 +5,21 @@
   `kv_replay`'s prefix lookup, the offline optimum (Belady with bypass) is
   1.9–25.2 pp of chunk hit ratio above exact LRU on the four Bailian traces at
   1,024 chunks and at 0.5–5% of distinct chunks. Almost none of that gap is touch
-  order. On the FreeInference weeks, touch order is most of the gap at 1% and
-  below. At 2% and above, Belady leaves at most 0.451 pp over tail-to-head LRU.
+  order. On the FreeInference weeks, touch order is 62–98% of the gap at 1,024
+  chunks, 0.5% and 1%, except on week 06-28 at 1%, where it is 39% of a 0.638 pp
+  gap. At 2% and above, Belady leaves at most 0.451 pp over tail-to-head LRU.
   S3-FIFO beats LRU on traceB by +8.056 pp at 1,024 chunks and by +1.039 to +7.171
-  pp at 0.5–5%. Gate-only write refusal loses there. Neither S3-FIFO nor gate-only
-  write refusal captures much of traceA's gap.
+  pp at 0.5–5%. Gate-only write refusal loses there at 1% and below. Neither
+  S3-FIFO nor gate-only write refusal captures much of traceA's gap.
 
 The question comes from arXiv 2609.28870 ("When Fancy Eviction Fails"). Its
 simulator uses 16-token blocks, an engine cache in front, hits counted past
 gaps, and an LRU that touches deepest-first. In it, no online policy beats LRU by
 much on FreeInference. S3-FIFO's quick demotion wins on Bailian at small sizes:
-on To-B (traceB here) it gains +8.8 pp at 24 GiB, about +5 pp near 59 GiB and
-about +3.5 pp at 96 GiB, and on Coder about +2.3 pp at 24 GiB. This entry asks
-whether that result holds at `kv_replay`'s granularity and lookup. It also asks
-how far exact LRU is from the best any policy could do. None of the LRU-baseline
+on To-B (traceB here) it gains +8.8 pp at 24 GiB. Read from its figures,
+the gain is about +5 pp near 59 GiB and about +3.5 pp at 96 GiB, and on Coder
+about +2.3 pp at 24 GiB. This entry asks whether that result holds at
+`kv_replay`'s granularity and lookup. It also asks how far exact LRU is from the best any policy could do. None of the LRU-baseline
 entries of 2026-12-21 and 2026-12-29 recorded that optimum.
 
 ## Question and predictions
@@ -37,7 +38,7 @@ Predictions, written before the recorded run:
    gate-only there. Refuted if S3-FIFO − LRU < +1 pp at every capacity. Anything
    between is undecided.
 4. **coder and thinking** (not a decision rule): the paper's signs at 1,024
-   chunks, + for coder and − for thinking.
+   chunks, + for coder and − for thinking (read from its figures).
 
 ## Method
 
@@ -71,9 +72,9 @@ Arms:
   - any other small victim goes to the ghost;
   - a main victim with freq > 0 is reinserted with freq − 1.
 
-  Touch order is head to tail. Two choices that Algorithm 1 leaves open: the
-  ghost is sized to main's target, not to its occupancy, and freq is kept on a
-  move to main.
+  Touch order is head to tail. The ghost is sized to main's target, not
+  to its occupancy. freq is kept on a move to main, as in Algorithm 1's
+  pseudo-code; the paper's text (§4.1) says the access bits are cleared.
 - **`gate-only`.** `lru-h2t` that stores no absent chunk while the 60 s turnover
   gate is on: `diag-gated-suppress-all` of
   [2026-12-29-kv-revisit-admission.md](2026-12-29-kv-revisit-admission.md),
@@ -148,7 +149,7 @@ All 125 control lines in
   06-07 it gives 6.733 / 72.058 / 95.601 / 97.954 / 98.065% at 0.5 / 1 / 2 / 5% /
   unbounded, the session-end-del table.
 - `lru-t2h` on 06-07 gives 91.582% at 1% and 97.186% at 2%, the values of an
-  earlier tail-to-head probe.
+  unpublished earlier probe.
 - `gate-only` equals `diag-gated-suppress-all` in hit and stored chunks at every
   shared cell. For example, traceB at 1% has 240,069 hits and 178,003 stored.
 - Unbounded, all five arms give identical hits on every trace.
@@ -158,8 +159,8 @@ All 125 control lines in
   at 1,024 chunks on traceB, 114,046 and 157,956 of 172,800 requests end with an
   orphan resident.
 
-The clairvoyant-retention probe on traceA recorded 47.3% at 2% and 39.0% at 1%.
-`belady` gives 47.341% and 38.998%.
+An unpublished earlier probe of clairvoyant retention on traceA recorded 47.3%
+at 2% and 39.0% at 1%. `belady` gives 47.341% and 38.998%.
 
 ## Results
 
@@ -262,24 +263,31 @@ chunks and +5.012 to +5.214 pp at 1%.
   Bailian traces, tail-to-head LRU closes at most 2.9% of the Belady gap. The
   gap is 1.9–10.5 pp on traceB, 16.0–25.2 on traceA, 10.6–16.5 on coder and
   3.2–11.4 on thinking. Bailian requests are short: the mean is 3.1 full chunks
-  on traceB and 8.6 on traceA (touches / requests). So the order inside a
-  request barely matters. What would matter is which requests' chunks to keep.
-- **On FreeInference, touch order is the gap at small stores, and above 2%
-  there is nothing left.** Week 06-07 at 1% has a gap of 21.0 pp, and
+  on traceB, 8.6 on traceA, 22.0 on coder and 18.1 on thinking, against 513 and
+  383 on the FreeInference weeks 06-28 and 06-07 (touches / requests). So the
+  order inside a request barely matters. What would matter is which requests'
+  chunks to keep.
+- **On FreeInference, touch order is most of the gap at small stores, and at 2%
+  and above little is left beyond it.** Week 06-07 at 1% has a gap of 21.0 pp, and
   tail-to-head LRU closes 92.9% of it. At 2% the gap is 2.04 pp and
   tail-to-head closes 77.8%; Belady − tail-to-head is 0.451 pp. On 06-28 at 2%
   and 5%, Belady is 0.218 and 0.077 pp above LRU. FreeInference's requests are
   long (up to 2,652 chunks on 06-28). Head-to-tail touch leaves the deepest
-  chunks of a long request resident and their parents evicted. No retention
-  policy can do much beyond a fixed touch order there.
-- **S3-FIFO's result transfers to traceB, and nowhere else.** At 256-token
+  chunks of a long request resident and their parents evicted. At 2% and
+  above, no retention policy can gain more than 0.451 pp over tail-to-head LRU.
+  Below that some headroom remains: 9.981 pp on 06-28 at 1,024 chunks, 3.143 pp
+  at 0.5% and 0.386 pp at 1%; 1.143 and 1.485 pp on 06-07 at 0.5% and 1%.
+- **S3-FIFO's gain is large only on traceB.** At 256-token
   chunks with prefix lookup it gains +8.056 pp at 1,024 chunks, close to the
   paper's +8.8 pp at its 24 GiB point. That is 77% of the Belady gap.
   - It gains +2.300 pp on coder at 1,024 chunks, as in the paper, but loses from
     1% up.
   - It gains +1.4 to +1.9 pp on traceA at ≤ 1%, against a Belady gap of 20–25
     pp, and loses 7.2 pp at 5%.
-  - On FreeInference it loses at every capacity.
+  - It gains +0.980 pp on thinking at 0.5% and loses at the other four
+    capacities.
+  - On FreeInference, with head-to-tail touch, it loses at every bounded
+    capacity.
 
   On traceB it moved only 288 chunks from small to main at 1,024 chunks and had
   2,884 ghost hits. Belady stored only 15,265 of 529,140 touched chunks there
@@ -333,4 +341,4 @@ breaks, the grid twice (`belady-sim grid`), the 1–4 s gate shifts
 (`belady-sim shifts`), and `report.py`. Results: `results/R1.csv` (grid),
 `results/S1.csv` (shifts), `results/report.md` (controls, every table and the
 verdicts), `results/summary.txt` (per-trace counts) and `results/digests.txt`
-(the run's digests, before the label change).
+(the run's digests, before the label change, with the guest's paths shortened).
