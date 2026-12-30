@@ -3306,8 +3306,9 @@ fn kv_replay_del_dead_error_reply_does_not_fail_the_request() {
 
 /// A session-end DEL pipeline whose connection closes at its first DEL fails
 /// the request, which is counted once, on whichever connection it was sent.
-/// At most `pipeline_depth` (2) of its 4 DELs are in flight: 2 were sent and
-/// the 2 never sent are counted in `kv_dels_skipped`.
+/// At most `pipeline_depth` (4, the tests' default) of its 6 DELs are in
+/// flight: 4 were sent, and the 2 never sent are counted in
+/// `kv_dels_skipped`.
 #[test]
 fn kv_replay_del_dead_failed_session_end_del_fails_the_request() {
     common::kv::isolated_arms(
@@ -3320,17 +3321,14 @@ fn kv_replay_del_dead_failed_session_end_del_fails_the_request() {
             });
             let rows = replay_on(
                 &server,
-                &[session_request(1, 1, &[1, 2, 3, 4])],
-                &format!(
-                    "{}connection.pipeline_depth = 2\ndel_dead = \"session-end\"",
-                    store_arm(arm)
-                ),
+                &[session_request(1, 1, &[1, 2, 3, 4, 5, 6])],
+                &format!("{}del_dead = \"session-end\"", store_arm(arm)),
                 2,
             );
             assert!(rows.is_empty(), "{arm}: {rows:?}");
             assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 1, "{arm}");
             assert_eq!(metrics::KV_REQUESTS.value(), 0, "{arm}");
-            assert_eq!(metrics::KV_DELS.value(), 2, "{arm}");
+            assert_eq!(metrics::KV_DELS.value(), 4, "{arm}");
             assert_eq!(metrics::KV_DELS_SKIPPED.value(), 2, "{arm}");
         },
     );

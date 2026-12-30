@@ -161,7 +161,7 @@ use kvtrace::{Geometry, KvObject, ModelSizes, ObjectMapper, Request, RequestRead
 use metriken::histogram::Histogram;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::future::Future;
 use std::io::{BufWriter, Write};
@@ -784,7 +784,7 @@ impl DeadState {
 
 /// `del_dead = "session-end+divergence"`: a request's candidates for its
 /// divergence DEL, from its claim ([`DeadState::claimed`]).
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Divergence {
     session: u64,
     /// The ordinal of the session's previous claimed request.
