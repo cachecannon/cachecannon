@@ -78,7 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   harvardMadsys/2026_prefixcache). Both write a kvtrace version 1 request trace that
   `[workload.kv_replay]` replays as it is. Their new dependencies (a chat-template engine, a
   tokenizer, zstd) sit behind kvtrace features that cachecannon leaves off, and nothing under
-  `cachetrace` changed, so neither `kv_replay` nor `trace_replay` behaves differently.
+  `cachetrace` changed, so neither `kv_replay` nor `trace_replay` behaves differently. (#341)
 
 ### Security
 - hdf5-metno is updated from 0.13.0 to 0.15.5 for RUSTSEC-2026-0719 (stack buffer overflow in
