@@ -55,8 +55,8 @@ failures were `io_uring_setup` returning `ENOMEM` when the test's runtime set
 up its rings, the host condition described under "Launch" below; the other
 (`kv_replay_streams_a_trace_longer_than_the_read_ahead`) ran its 20,000
 requests past the test's 30 s bound. Each failed test was then rerun alone
-(`--exact`), up to 16 times, and every one of the 47 passed: 25 on the first
-rerun, the rest after 1 to 7 more runs. Every failed rerun but two was the same
+(`--exact`), up to 9 times, and every one of the 47 passed: 25 on the first
+rerun, the rest after 1 to 8 more runs. Every failed rerun but two was the same
 `ENOMEM`. Of the other two, `kv_replay_streams_a_trace_longer_than_the_read_ahead`
 again exceeded its 30 s bound on its first rerun, and
 `kv_replay_store_connections_take_stores_off_the_lookup_path` recorded only
