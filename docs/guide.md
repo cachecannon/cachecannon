@@ -455,10 +455,10 @@ first `DEL` is sent, against the tracker at that moment.
   connection when it stores inline, has no SETs, or had its store dropped;
   otherwise, with `store_connections`, the store connection, and with
   `client = "vllm"`, the connection that answered the last SET), before that
-  request is counted finished. If the last of them fails before that point,
-  no session-end `DEL` is sent. The request's store time ends at its last
-  SET's reply, before the `DEL`. Requests of one session that overlap delay
-  it until the last is done.
+  request is counted finished. If the last of them fails before the first
+  session-end `DEL` is sent, none is sent. The request's store time ends at
+  its last SET's reply, before the `DEL`. Requests of one session that
+  overlap delay it until the last is done.
 - When the previous request is still storing at a divergence (requests of a
   session overlapping, or its store queued), its SETs can reach the server
   after the `DEL`; they then stay. A store dropped at a full queue sent
