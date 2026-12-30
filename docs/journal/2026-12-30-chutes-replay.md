@@ -52,8 +52,9 @@ test --lib` (286 passed, 1 ignored) passed. The two integration binaries
 failed on their first run, with the host's 1-minute load average at 113 after
 the first and 185 after the second, on 32 hardware threads: `--test
 trace_replay -- --test-threads=1` 4 of its tests, `--test kv_replay --
---test-threads=1` 43 of 69. 46 of those 47 failures were `io_uring_setup` returning `ENOMEM` when the test's runtime set
-up its rings, the host condition described under "Launch" below; the other
+--test-threads=1` 43 of 69. 46 of those 47 failures were `io_uring_setup`
+returning `ENOMEM` when the test's runtime set up its rings, the
+host condition described under "Launch" below; the other
 (`kv_replay_streams_a_trace_longer_than_the_read_ahead`) ran its 20,000
 requests past the test's 30 s bound. Each failed test was then rerun alone
 (`--exact`), up to 9 times, and every one of the 47 passed: 25 on the first
