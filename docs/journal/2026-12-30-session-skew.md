@@ -86,6 +86,8 @@ under `nice -n 10`.
   60.0% and top-5% 33.1 / 39.3 / 42.2% for 06-07, 06-28 top-level and 06-28
   with subagents kept. No other rule among floor, ceil and round reproduces
   all six.
+- A second run of `loo` with the same binary reproduced `loo-w0607.csv` byte
+  for byte.
 
 ## Results
 
