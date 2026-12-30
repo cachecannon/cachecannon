@@ -13,9 +13,10 @@
 
 ## Problem
 
-The traces replayed in this journal so far are coding-agent, tool-agent and
-API traffic (2026-12-27-freeinference-replay, 2026-12-21-kv-trace-sessions),
-with no human chat or roleplay. The Chutes trace has it. It is published in
+The replays in this journal include a coding-agent trace
+(2026-12-27-freeinference-replay) and the Qwen-Bailian traces
+(2026-12-21-kv-trace-sessions), of which traceA is to-C chat. The Chutes trace
+adds chat and roleplay traffic from another service. It is published in
 PrefixSim's binary `lcp` format as `chutes.lcp.zst` in
 <https://huggingface.co/datasets/harvardMadsys/2026_prefixcache> (CC BY 4.0;
 the traces of arXiv 2609.28870). pelikan-io/cachesim#41 (e85f1d0) added
@@ -48,10 +49,10 @@ no code change.
 After the pin move, `cargo fmt --all -- --check`, `cargo clippy --all-targets
 -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` and `cargo
 test --lib` (286 passed, 1 ignored) passed. The two integration binaries
-failed on their first run with the host's 1-minute load average between about
-110 and 240 on 32 cores: `--test trace_replay -- --test-threads=1` 4 of its
-tests, `--test kv_replay -- --test-threads=1` 43 of 69. 46 of those 47
-failures were `io_uring_setup` returning `ENOMEM` when the test's runtime set
+failed on their first run, with the host's 1-minute load average at 113 after
+the first and 185 after the second, on 32 hardware threads: `--test
+trace_replay -- --test-threads=1` 4 of its tests, `--test kv_replay --
+--test-threads=1` 43 of 69. 46 of those 47 failures were `io_uring_setup` returning `ENOMEM` when the test's runtime set
 up its rings, the host condition described under "Launch" below; the other
 (`kv_replay_streams_a_trace_longer_than_the_read_ahead`) ran its 20,000
 requests past the test's 30 s bound. Each failed test was then rerun alone
@@ -126,7 +127,7 @@ after), 257,959 chunks, 60,907 distinct, 2,003 without a chunk. Its totals:
 | chunks hit (GETs) / missed (SETs) | 197,052 / 60,907 |
 | full hits; chunk-0 misses | 11; 3,067 |
 
-The window's first and last arrivals are 958 ms and 86,398.704 s into it.
+The window's first and last arrivals are 958 ms and 86,398.703 s into it.
 
 ## Replay
 
@@ -136,7 +137,9 @@ Valkey 8 (`docker.io/valkey/valkey:8`) under podman, on loopback, `--save ""
 --appendonly no`, `maxmemory` 0, `noeviction`. cachecannon release build at the
 pin-move commit, open loop, 64 connections, 4 threads, `pipeline_depth = 32`,
 `request_timeout = "5s"`, `kv_bytes_per_token = 16` (4 KiB objects), `tp = 1`,
-`set-from-miss`, `key_prefix = "kv:"`, hex keys, warmup 0.
+`set-from-miss`, `key_prefix = "kv:"`, hex keys, warmup 0, `duration =
+"3600s"` (an upper bound), `requests_out` on, and the `[admin]` listener with a
+parquet recording at 1 s intervals.
 
 **Speedup 72**, chosen before the run: the window's arrivals span 86,397.7 s,
 so 1,200 s (20 minutes) of wall time.
@@ -156,17 +159,21 @@ so 1,200 s (20 minutes) of wall time.
 One run, 16:00:54 to 16:21:08 UTC on 2026-12-30 (the wall-clock date of the
 run, not of the trace). The release binary was built at 7e0683f.
 
-**Launch.** On this host `io_uring_setup` failed intermittently with `ENOMEM`
-for ringline's 4,096-entry rings (65,536 CQEs, `IORING_SETUP_SQE128 |
-IORING_SETUP_CQE32`): the run's first 11 launches failed in ring setup, before
-any trace request was sent, and the 12th started. It is a host condition, not
-a cachecannon or setting one: a standalone `io_uring_setup` with the same
-flags from Python failed at a rate that varied from minute to minute, and
-succeeded with a soft `RLIMIT_MEMLOCK` of 0, so the kernel does not charge
-rings to the locked-memory limit (ringline's own probe agreed: its error named
-no `RLIMIT_MEMLOCK` cause). Valkey was flushed and its statistics reset before
-each launch. An earlier launch that did start was discarded, not reported:
-a second retry loop flushed Valkey under it.
+**Launch.** On this host (Linux 7.2.12) `io_uring_setup` failed intermittently
+with `ENOMEM` for ringline's default rings (4,096 submission and 65,536
+completion entries, `IORING_SETUP_SQE128 | IORING_SETUP_CQE32`). The run's
+first 11 launches failed in ring setup, before any trace request was sent, and
+the 12th started. 2026-12-15-ring-setup-enomem describes a kernel bug with this
+symptom: setup fails when no contiguous 4 MiB block is free, however much
+memory is free, and v7.2.12 does not have the fix. `/proc/buddyinfo`, read
+between two failed launches, showed no free 4 MiB block in the Normal zone and
+31 in the DMA zones. The failing allocation was not traced, so the match is not
+proven. `RLIMIT_MEMLOCK` is not the cause: plain rings set up under a soft
+limit of 0, and ringline's error did not name the limit. Valkey was flushed and
+its statistics reset before each of these 12 launches. Before them, 21 launches
+had failed the same way and one had started; that one was stopped and
+discarded, because a second retry loop flushed Valkey under it. Two short
+diagnostic launches were also discarded.
 
 | | prediction or bound | measured |
 |---|---|---|
@@ -190,10 +197,12 @@ stores exactly the chunks its lookup missed), 0 rejected or failed calls, and
 `kv_stores_dropped`, `connections_failed` and the `disconnects_*` counters
 were 0, as were ringline's `sqe_submit_failures`, `push_retry_waits`,
 `cq_overflow` and `cqe_dropped`. ringline's `pool` group
-(`send_exhausted`, `standalone_tasks_exhausted`) is not among the metrics this
-build records. The maximum schedule lag was 1,081 ms; 198 requests started
-more than 100 ms late. The host's 1-minute load average was between about 100
-and 200 on 32 cores during the effort.
+(`send_exhausted`, `standalone_tasks_exhausted`) has no column in the
+recording. A counter group has no value until one of its counters is first
+incremented, so none of them had been by the last snapshot. The maximum
+schedule lag was 1,081 ms; 198 requests started more than 100 ms late. The
+host's 1-minute load average, sampled seven times during the effort but not
+during the replay, was between 109 and 242 on 32 hardware threads.
 
 ### Verdicts
 
@@ -226,13 +235,9 @@ and 200 on 32 cores during the effort.
    12 of 61 chunks against a bound of 60, and sent 49 SETs where the bound
    misses 1). That fits the mechanism of the 2026-12-27 entry: a request whose
    lookup ran before an earlier request's stores of the same chunks were
-   answered misses them and stores them again. Which requests overlapped was
-   not checked chunk by chunk.
-
-This is a functional check at 4 KiB objects with no capacity limit. Object
-size does not change which chunks hit when nothing is evicted, and the
-latency and throughput figures of the run were not examined (CLAUDE.md,
-"Before trusting a measurement").
+   answered misses them and stores them again. For each of the seven, the
+   missing chunks are held by exactly one earlier request of the window, which
+   arrived 22 to 327 ms before it at `speedup = 72`.
 
 ## What this does not show
 
