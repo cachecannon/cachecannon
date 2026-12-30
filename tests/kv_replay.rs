@@ -3692,6 +3692,33 @@ fn kv_replay_session_sequential_failed_request_does_not_stall_its_session() {
     );
 }
 
+/// Two requests with no `session_id` and the same `req_id` are one session:
+/// the second, read while the first is still storing, runs after it, and
+/// every request finishes.
+#[test]
+fn kv_replay_session_sequential_requests_sharing_a_req_id_all_finish() {
+    common::kv::isolated(
+        "kv_replay_session_sequential_requests_sharing_a_req_id_all_finish",
+        || {
+            let server = Server::with_hooks(Hooks {
+                delay_set: Some((key(1, 0), Duration::from_millis(500))),
+                ..Default::default()
+            });
+            let trace = [
+                request(7, 0, &[1], CHUNK_TOKENS + 1),
+                request(7, 100, &[2], CHUNK_TOKENS + 1),
+                request(8, 200, &[3], CHUNK_TOKENS + 1),
+            ];
+            let started = std::time::Instant::now();
+            let rows = replay_on(&server, &trace, &session_sequential(1, "inline"), 3);
+            let took = started.elapsed();
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0);
+            assert!(took < RUN_BOUND, "the run took {took:?}");
+        },
+    );
+}
+
 /// `max_sessions = 1`: session 2, whose first request is between session
 /// 1's two in the trace, starts only once session 1's last request has
 /// stored.

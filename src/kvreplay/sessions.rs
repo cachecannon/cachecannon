@@ -200,10 +200,7 @@ impl SessionGate {
             }
             *left.entry(key_of(&req)).or_default() += 1;
         }
-        let sessions = left
-            .keys()
-            .filter(|k| matches!(k, Key::Session(_)))
-            .count();
+        let sessions = left.keys().filter(|k| matches!(k, Key::Session(_))).count();
         if sessions == 0 {
             tracing::warn!(
                 "kv_replay release = \"session-sequential\": no request of the trace has a \

@@ -70,7 +70,14 @@ previous request of its session finished. `docs/reference.md`,
    connection, a timeout, an error reply that fails it), and its session's
    next request is due its gap after that. Hand-backs (a request whose
    connection closed before the server answered) are not failures and do not
-   release anything; the request runs again first.
+   release anything; the request runs again first. With `client = "vllm"`,
+   `StoreTasks::fail` counts the request failed at its first failed SET, while
+   its other SET tasks stay queued or in flight and are still sent (found by
+   reading `fail_task` and `note_taken`; not tested, since it needs one SET of
+   several to fail). Those SETs can overlap the session's next request, so
+   "never overlap" holds except after such a failure. The behaviour is left
+   as it is: holding the release for SETs of a failed request would make a
+   failure's release depend on the server answering the rest.
 6. **A `session-sequential` footer under `release = "timestamp"` warns, it
    does not refuse.** Such a replay is a defined workload, the one the
    replay produced before this change, and refusing it would break configs
@@ -83,13 +90,13 @@ previous request of its session finished. `docs/reference.md`,
    claim-order rule (`src/kvreplay.rs`, "Order") exists so that the same
    chunks are candidates in every run of a trace; under this release the
    live-session set itself depends on timing, and that is what a session-end
-   DEL should follow. Since a session's requests never overlap, its end DEL
-   follows its last store.
+   DEL should follow. Since a session's requests do not overlap, its end DEL
+   follows its last store, except after a failed request (item 5's caveat).
 8. **FreeInference.** With `--subagent-sessions own` (cachesim's default) a
    sub-agent has its own session id, and on week 2026-06-28 no request starts
    before an earlier one of its session ends (counted for this design from the
    converted trace's timestamps and recorded latencies; not re-measured here),
-   so this release keeps the recorded order. Under `root`, a parent and its sub-agents share an
+   so this release keeps the recorded order. Only that week was checked. Under `root`, a parent and its sub-agents share an
    id and are serialized together. The reference says to use `own`.
 9. **One timer per worker.** The gate, shared by every worker, keeps released
    requests in a heap by due time. A worker's dispatcher takes the earliest
@@ -99,19 +106,26 @@ previous request of its session finished. `docs/reference.md`,
    a request due before the dispatcher's planned wakeup; no timer is armed per
    session or per request.
 10. **`speedup = 0` is refused** with this release: a gap divided by 0 has no
-    length. A request without a `session_id` is a session of its own, so a
-    trace without sessions replays as open loop, with a warning.
+    length. A request without a `session_id` is a session of its own, keyed
+    on its `req_id`, so a trace without sessions replays as open loop, with a
+    warning. Requests without a `session_id` that share a `req_id` share that
+    session and run one after the other (see "Defects found in review").
 11. **Reading.** Every due time is at least the request's own timestamp
     divided by `speedup`, by induction over a session's requests. The gate
-    therefore reads the trace only up to the present in trace time and never
-    finds a request late. Requests of sessions behind their trace time are
-    held until due; with `max_sessions` that can be every request of every
-    waiting session read so far. A pass over the trace at load counts each
+    therefore reads the trace only up to one request past the present in
+    trace time, and a dispatcher with nothing due sleeps no later than that
+    last request's trace time, even when it is held. A request is then found
+    late only when no worker has an idle connection or the reader thread is
+    behind. Requests read and not yet due are held, beyond the 16,384 of the
+    reader's read-ahead: every request of a session behind its trace time,
+    and with `max_sessions` every request of every waiting session read so
+    far, up to the whole trace. A pass over the trace at load counts each
     session's requests so that its last one is known, as `del_dead` does.
 
 `release = "timestamp"`, the default, takes none of the new paths: the gate is
 `None`, `session_over` returns at once, and the dispatcher's wait was moved
-into `dispatch_wait` unchanged. All existing `kv_replay` tests pass.
+into `dispatch_wait` unchanged. For the test results, and the comparison with
+the base commit, see "Test runs" below.
 
 ## Tests
 
@@ -136,7 +150,7 @@ A completion check, not a performance measurement. cachecannon 2942db9
 (debug build, `--features ringline/force-mio`; a499e77 differs from it only in
 formatting) against Valkey 8.1.13 (the `valkey/valkey:8` container image) on
 loopback, no `maxmemory`, no persistence, on a shared 32-CPU Linux host at a
-load average of 160-220 from other work, while the mutation tests below were
+load average of 160-220 from other work, while the mutation tests above were
 building. The trace: the SWE-bench part of the LMCache agentic dataset
 (revision `6e043b9e89865df3aec19fd5679286b683bfd70e`) converted by cachesim
 c759bc6 (`convert -f lmcache-agentic --source swebench --chunk-tokens 256`,
@@ -170,6 +184,45 @@ The lag and the latencies (GET p50 200 ms) are the generator's, not
 Valkey's: 665 requests are due at time 0 against 256 connections, and the
 build was unoptimized on an overloaded host. They are not separated here,
 and are not a measurement of the release's lag.
+
+## Defects found in review
+
+Both were found in review at c4d28d8 and fixed in 73af4ab.
+
+**Late reads.** `SessionGate::take` stops reading at the first request whose
+trace time is after now, and returned only the earliest released due time as
+the dispatcher's wakeup. When that request was held (its session busy, or
+waiting for a slot), nothing woke the dispatcher at its trace time, so it slept
+up to `IDLE_SLEEP_MAX` (50 ms) and found the requests behind it late, which
+`kv_schedule_lag` reported. The wakeup is now the earlier of the earliest
+released due time and the last read request's trace time (`wake_at`), the
+latter only while it is ahead of now and the trace is not exhausted: a reader
+that is behind leaves it in the past, where it would give a zero sleep and a
+spin. Measured with a reproduction outside the suite: session 1's first SET is
+held 4 s, and each of its 24 later requests is read and held 3 ms before
+another session's first request; lag of the other sessions' requests, debug
+build, at a host load average of 110-145:
+
+| | median lag, three runs |
+|---|---|
+| without the fix, `session-sequential` | 36.8, 23.0, 27.0 ms |
+| with the fix, `session-sequential` | 3.0, 15.4, 2.7 ms |
+| `timestamp`, same runs | 1.1 to 21 ms |
+
+The `timestamp` arm, which the fix does not touch, ranged as widely as the
+fixed arm, so what remains is the host's noise rather than the gate's.
+`a_held_request_bounds_the_wait_by_read_to` fails without the fix ("a
+wakeup" expected, none given).
+
+**Requests sharing a `req_id` without a `session_id`.** Such requests share
+`Key::Single(req_id)`, and a `Single` session ended at its first request's
+end, which removed the session with its queue: a second request read while
+the first was running was lost, and the run lasted until `duration` (2 of 3
+requests in 65.9 s in the review's reproduction). The scan now counts every
+key, `Single` included, so such requests run one after the other.
+`requests_sharing_a_req_id_run_one_after_the_other` (unit) and
+`kv_replay_session_sequential_requests_sharing_a_req_id_all_finish`
+(integration, 2 of 3 rows without the fix) pin it.
 
 ## Open
 
