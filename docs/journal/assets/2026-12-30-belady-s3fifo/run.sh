@@ -49,8 +49,14 @@ for w in coder thinking traceA traceB; do
 done
 
 echo "== prep (CANNON-163 and CANNON-237 prep.py, unchanged)"
-[ -x "$J"/venv/bin/python ] || python3 -m venv "$J"/venv
-"$J"/venv/bin/pip install -q pyarrow numpy
+if ! "$J"/venv/bin/python -m pip --version > /dev/null 2>&1; then
+  rm -rf "$J"/venv
+  python3 -m venv "$J"/venv || {
+    sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q python3-venv
+    python3 -m venv "$J"/venv
+  }
+fi
+"$J"/venv/bin/python -m pip install -q pyarrow numpy
 "$J"/venv/bin/python -I "$A"/2026-12-29-kv-revisit-admission/prep.py "$J"/conv "$J"/fi0628 "$J"/prep
 "$J"/venv/bin/python -I "$A"/2026-12-29-session-end-del/prep.py \
   "$J"/fi0607/requests.parquet "$J"/fi0607/sessions.parquet "$J"/prep/w0607.dsim drop
@@ -82,7 +88,7 @@ T="traceB=traceB.rsim traceA=traceA.rsim coder=coder.rsim thinking=thinking.rsim
 "$J"/bin/belady-sim grid "$O"/R2.csv $T 2> "$O"/R2.log > /dev/null
 # shellcheck disable=SC2086
 "$J"/bin/belady-sim shifts "$O"/S1.csv $T 2> "$O"/S1.log > /dev/null
-tail -1 "$O"/R1.log "$O"/R2.log "$O"/S1.log
+tail -n 1 "$O"/R1.log "$O"/R2.log "$O"/S1.log
 cd "$O"
 sha256sum R1.csv R2.csv S1.csv "$B"/belady-sim.rs "$B"/report.py "$B"/run.sh \
   "$J"/prep/*.rsim "$J"/prep/*.dsim | tee digests.txt
