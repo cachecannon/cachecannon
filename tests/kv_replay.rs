@@ -3650,12 +3650,14 @@ fn kv_replay_session_sequential_failed_request_does_not_stall_its_session() {
         |arm| {
             let (hooks, kv_toml) = if arm == "timeout" {
                 (
+                    // A 2 s timeout, so that only the held SET times out on
+                    // a loaded host.
                     Hooks {
-                        delay_set: Some((key(1, 0), Duration::from_secs(3))),
+                        delay_set: Some((key(1, 0), Duration::from_secs(6))),
                         ..Default::default()
                     },
                     "release = \"session-sequential\"\nspeedup = 1\n\
-                     connection.request_timeout = \"500ms\""
+                     connection.request_timeout = \"2s\""
                         .to_string(),
                 )
             } else {
