@@ -48,7 +48,7 @@ for w in coder thinking traceA traceB; do
   "$CS" convert -f bailian -i "$J"/raw/$w.jsonl -o "$J"/conv/$w.parquet
 done
 
-echo "== prep (CANNON-163 and CANNON-237 prep.py, unchanged)"
+echo "== prep (the 2026-12-29 kv-revisit-admission and session-end-del prep.py, unchanged)"
 if ! "$J"/venv/bin/python -m pip --version > /dev/null 2>&1; then
   rm -rf "$J"/venv
   python3 -m venv "$J"/venv || {

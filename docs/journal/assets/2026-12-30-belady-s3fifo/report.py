@@ -12,11 +12,11 @@ import sys
 ARMS = ["lru-h2t", "lru-t2h", "s3fifo", "gate-only", "belady"]
 CAPS = ["1024", "0.5%", "1%", "2%", "5%", "unbounded"]
 TRACES = ["traceB", "traceA", "coder", "thinking", "w0628", "w0607"]
-# CANNON-163 trace names -> this run's
+# kv-revisit-admission (2026-12-29) trace names -> this run's
 C163 = {"traceB": "traceB", "traceA": "traceA", "coder": "coder", "thinking": "thinking",
         "freeinference": "w0628"}
-# CANNON-237 exact-LRU table (week 2026-06-07, arm 1) and the reviewer's
-# tail-to-head probe (research/cannon-242), chunk hit %, 3 decimals.
+# session-end-del (2026-12-29) exact-LRU table (week 2026-06-07, arm 1) and the reviewer's
+# earlier tail-to-head probe, chunk hit %, 3 decimals.
 W0607_H2T = {"0.5%": 6.733, "1%": 72.058, "2%": 95.601, "5%": 97.954, "unbounded": 98.065}
 W0607_T2H = {"1%": 91.582, "2%": 97.186}
 
@@ -54,7 +54,7 @@ def main():
         return 100.0 * int(r["hit_chunks"]) / int(r["touches"])
 
     lines = []
-    # 1. lru-h2t and gate-only against CANNON-163.
+    # 1. lru-h2t and gate-only against the kv-revisit-admission results.
     for (t, a, c), r in sorted(c163.items()):
         if t not in C163 or c not in CAPS:
             continue
@@ -62,17 +62,17 @@ def main():
         h163 = int(r["touches"]) - int(r["missed_chunks"])
         if a == "admit-all":
             lines.append(control(hit(mine, "lru-h2t", c) == h163,
-                                 f"lru-h2t {mine} {c}: {hit(mine, 'lru-h2t', c)} vs CANNON-163 admit-all {h163}"))
+                                 f"lru-h2t {mine} {c}: {hit(mine, 'lru-h2t', c)} vs kv-revisit-admission admit-all {h163}"))
         if a == "diag-gated-suppress-all":
             ok = hit(mine, "gate-only", c) == h163 and \
                 int(g[(mine, "gate-only", c)]["stored"]) == int(r["stored_chunks"])
             lines.append(control(ok, f"gate-only {mine} {c}: {hit(mine, 'gate-only', c)} hit, "
-                                     f"{g[(mine, 'gate-only', c)]['stored']} stored vs CANNON-163 "
+                                     f"{g[(mine, 'gate-only', c)]['stored']} stored vs kv-revisit-admission "
                                      f"diag-gated-suppress-all {h163}, {r['stored_chunks']}"))
     # 2. Week 06-07.
     for c, v in W0607_H2T.items():
         lines.append(control(round(pct("w0607", "lru-h2t", c), 3) == v,
-                             f"lru-h2t w0607 {c}: {pct('w0607', 'lru-h2t', c):.3f}% vs CANNON-237 {v}"))
+                             f"lru-h2t w0607 {c}: {pct('w0607', 'lru-h2t', c):.3f}% vs session-end-del {v}"))
     for c, v in W0607_T2H.items():
         lines.append(control(round(pct("w0607", "lru-t2h", c), 3) == v,
                              f"lru-t2h w0607 {c}: {pct('w0607', 'lru-t2h', c):.3f}% vs probe {v}"))

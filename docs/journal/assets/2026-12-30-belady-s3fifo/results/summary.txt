@@ -1,0 +1,6 @@
+TRACE traceB requests=172800 touches=529140 distinct=250990 max_request_chunks=259 parent_conflicts=0 depth_conflicts=0 requests_with_repeated_chunk=0 caps=1024:1024/0.5%:1254/1%:2509/2%:5019/5%:12549/unbounded:inf
+TRACE traceA requests=43058 touches=370844 distinct=163070 max_request_chunks=348 parent_conflicts=0 depth_conflicts=0 requests_with_repeated_chunk=0 caps=1024:1024/0.5%:815/1%:1630/2%:3261/5%:8153/unbounded:inf
+TRACE coder requests=43011 touches=944790 distinct=320072 max_request_chunks=100 parent_conflicts=0 depth_conflicts=0 requests_with_repeated_chunk=0 caps=1024:1024/0.5%:1600/1%:3200/2%:6401/5%:16003/unbounded:inf
+TRACE thinking requests=10812 touches=195968 distinct=107002 max_request_chunks=201 parent_conflicts=0 depth_conflicts=0 requests_with_repeated_chunk=0 caps=1024:1024/0.5%:535/1%:1070/2%:2140/5%:5350/unbounded:inf
+TRACE w0628 requests=48532 touches=24874478 distinct=438839 max_request_chunks=2652 parent_conflicts=0 depth_conflicts=0 requests_with_repeated_chunk=0 caps=1024:1024/0.5%:2194/1%:4388/2%:8776/5%:21941/unbounded:inf
+TRACE w0607 requests=6859 touches=2626818 distinct=50836 max_request_chunks=802 parent_conflicts=0 depth_conflicts=0 requests_with_repeated_chunk=0 caps=1024:1024/0.5%:254/1%:508/2%:1016/5%:2541/unbounded:inf

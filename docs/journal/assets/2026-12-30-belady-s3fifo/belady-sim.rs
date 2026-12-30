@@ -31,7 +31,7 @@
 //!   reinsert it at main's head with freq - 1 and continue; else drop t and
 //!   stop.
 //! - `gate-only`: `lru-h2t`, but while the 60 s turnover gate is on no absent
-//!   chunk is stored (CANNON-163's revisit-sim `diag-gated-suppress-all`,
+//!   chunk is stored (the 2026-12-29 kv-revisit-admission revisit-sim's `diag-gated-suppress-all`,
 //!   gate code copied unchanged). Present chunks are still refreshed.
 //! - `belady`: furthest-next-touch with bypass. Next touch is the index of the
 //!   chunk's next touch in the whole trace in replay order (requests in order,
@@ -163,7 +163,7 @@ fn read_all(path: &str) -> Vec<u8> {
     buf
 }
 
-/// CANNON-163 prep.py format: b'RSIM', u32 1, u64 n_requests, n_touches,
+/// 2026-12-29-kv-revisit-admission prep.py format: b'RSIM', u32 1, u64 n_requests, n_touches,
 /// n_distinct, n_sessions; (i64 t_ms, u32 session, u32 n) per request; u32 ids.
 fn load_rsim(name: &str, path: &str) -> Trace {
     let buf = read_all(path);
@@ -188,7 +188,7 @@ fn load_rsim(name: &str, path: &str) -> Trace {
     Trace::build(name, t, n, chunks, nd)
 }
 
-/// CANNON-237 prep.py format: b'DSIM', u32 1, u64 n_requests, n_touches,
+/// 2026-12-29-session-end-del prep.py format: b'DSIM', u32 1, u64 n_requests, n_touches,
 /// n_distinct, n_sessions, i64 t0; 24-byte requests (i64 t, u32 s, i32 step,
 /// u32 n, u8 tr, u8 sub, u16 pad); u32 ids.
 fn load_dsim(name: &str, path: &str) -> Trace {
@@ -296,7 +296,7 @@ impl List {
     }
 }
 
-/// Turnover gate, copied from CANNON-163 revisit-sim.
+/// Turnover gate, copied from the 2026-12-29 kv-revisit-admission revisit-sim.
 struct Gate {
     d: u64,
     buckets: VecDeque<(i64, u64)>,
