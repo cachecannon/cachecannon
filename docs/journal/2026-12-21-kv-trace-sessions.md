@@ -403,6 +403,9 @@ previous request is a replay rule, so it belongs in `kv_replay`.
 workload's timing: a session's requests can overlap, and by default all sessions
 start at 0. The footer records `timestamps_wall_clock = false`.
 
+Update 2026-12-30: `release = "session-sequential"` is that mode
+(`2026-12-30-session-sequential-release.md`).
+
 ### Converter facts
 
 Qwen/Qwen3-14B tokenizer and chat template at
