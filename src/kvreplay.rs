@@ -145,13 +145,21 @@
 //! time (`protocol = "dma"` requires `pipeline_depth = 1`).
 //!
 //! Timing: the trace's timestamps divided by `speedup` (open loop), or as
-//! fast as connections free up (`speedup = 0`, closed loop). Each worker runs
-//! one dispatcher task that hands trace requests to its idle connections and
-//! sleeps until a request's scheduled time, so the schedule costs one timer
-//! per worker rather than one per connection (see `CLAUDE.md`, "Price any
-//! per-request timer").
+//! fast as connections free up (`speedup = 0`, closed loop). With `release =
+//! "session-sequential"`, a session's next request is due its trace gap,
+//! divided by `speedup`, after its previous request finished
+//! (`kvreplay/sessions.rs`). Each worker runs one dispatcher task that hands
+//! trace requests to its idle connections and sleeps until a request's
+//! scheduled time, so the schedule costs one timer per worker rather than one
+//! per connection or request (see `CLAUDE.md`, "Price any per-request
+//! timer").
+//!
+//! With `release = "session-sequential"` and `del_dead`, the tracker enters
+//! requests as the session gate releases them, not in trace order: within a
+//! session that is trace order, and across sessions it depends on when each
+//! session's requests finished.
 
-use crate::config::{KvClient, KvDelDead, KvKeyFormat, KvWriteRule};
+use crate::config::{KvClient, KvDelDead, KvKeyFormat, KvRelease, KvWriteRule};
 use crate::metrics;
 use crate::output::{KvReplayResults, LatencyStats};
 use crate::worker::{
@@ -176,6 +184,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "dma")]
 mod dma;
+mod sessions;
 #[cfg(feature = "dma")]
 pub(crate) use dma::drive_dma;
 
@@ -232,6 +241,9 @@ pub struct KvReplay {
     del_dead: KvDelDead,
     /// With `del_dead` on: the live sessions and the chunks they touched.
     dead: Option<DeadTracker>,
+    /// With `release = "session-sequential"`: the requests held until their
+    /// session's previous request is over, and those released.
+    sessions: Option<sessions::SessionGate>,
     /// When trace time 0 is, set by the runner as warmup starts.
     start: OnceLock<Instant>,
     /// Requests finished, replayed or failed.
@@ -320,6 +332,8 @@ impl KvReplay {
             object_bytes = object_size,
             timing = if cfg.speedup == 0.0 {
                 "closed-loop".to_string()
+            } else if cfg.release == KvRelease::SessionSequential {
+                format!("session-sequential at {}x", cfg.speedup)
             } else {
                 format!("open-loop at {}x", cfg.speedup)
             },
@@ -345,7 +359,14 @@ impl KvReplay {
             None
         };
 
+        if let Some(warning) = sessions::timing_warning(reader.metadata(), cfg.release) {
+            tracing::warn!("kv_replay trace {}: {warning}", cfg.trace.display());
+        }
         let first_ts = first.timestamp;
+        let sessions = match cfg.release {
+            KvRelease::SessionSequential => Some(sessions::SessionGate::scan(cfg, first_ts)?),
+            KvRelease::Timestamp => None,
+        };
         let (requests, state) = spawn_reader(cfg.trace.clone(), reader, first)?;
         Ok(Self {
             requests,
@@ -367,6 +388,7 @@ impl KvReplay {
             second_round,
             del_dead: cfg.del_dead,
             dead,
+            sessions,
             start: OnceLock::new(),
             finished: AtomicUsize::new(0),
             fatal_error: OnceLock::new(),
@@ -515,13 +537,39 @@ impl KvReplay {
         let chunks = self.session_done(req);
         let ranks = self.mapper.sharding().ranks;
         metrics::KV_DELS_SKIPPED.add(chunks.len() as u64 * ranks);
+        self.session_over(req, None);
     }
 
-    /// Count a request failed whose session bookkeeping is done already
-    /// (its session-end DEL was sent and failed).
-    fn fail_counted(&self) {
+    /// Count `req` failed whose `del_dead` bookkeeping is done already (its
+    /// session-end DEL was sent and failed).
+    fn fail_counted(&self, req: &Request) {
         self.mark_finished();
         metrics::KV_REQUESTS_FAILED.increment();
+        self.session_over(req, None);
+    }
+
+    /// With `release = "session-sequential"`, `req` is over, finished or
+    /// failed: release its session's next request (`sessions.rs`), and wake
+    /// this worker's dispatcher if that one is due before it would wake.
+    /// `ready_ns` is the request's `Outcome::ready_ns` when it finished.
+    fn session_over(&self, req: &Request, ready_ns: Option<u64>) {
+        let (Some(gate), Some(&start)) = (&self.sessions, self.start.get()) else {
+            return;
+        };
+        if let Some(due) = gate.over(start, req, Instant::now(), ready_ns)
+            && let Some(d) = dispatcher()
+        {
+            d.wake_if_before(due);
+        }
+    }
+
+    /// Enter a request taken from the session gate in `del_dead`'s tracker,
+    /// as [`claim`](Self::claim) does for one taken from the reader.
+    fn enter_claim(&self, req: &Request) -> Divergence {
+        match self.dead {
+            Some(ref dead) => dead.state.lock().unwrap().claimed(req, dead.divergence),
+            None => Divergence::default(),
+        }
     }
 
     /// With `del_dead` on, `req` is over: the chunks its session's end DELs,
@@ -533,7 +581,7 @@ impl KvReplay {
         }
     }
 
-    /// When `req` is due, in open loop.
+    /// When `req` is due, in open loop with `release = "timestamp"`.
     fn scheduled_at(&self, start: Instant, req: &Request) -> Option<Instant> {
         if self.closed_loop() {
             return None;
@@ -1301,9 +1349,22 @@ struct KvDispatcher {
     task_waiting: RefCell<VecDeque<(Rc<Slot<Task>>, bool)>>,
     /// With `client = "vllm"`: stores with SETs still queued.
     stores_queued: Cell<usize>,
+    /// With `release = "session-sequential"`: when the sleeping dispatcher
+    /// will wake, while it has a connection waiting. A request released
+    /// sooner on this worker wakes it.
+    wake_at: Cell<Option<Instant>>,
 }
 
 impl KvDispatcher {
+    /// Wake the sleeping dispatcher if it would wake after `due`.
+    fn wake_if_before(&self, due: Instant) {
+        if self.wake_at.get().is_some_and(|at| due < at)
+            && let Some(w) = self.idle.borrow_mut().take()
+        {
+            w.wake();
+        }
+    }
+
     /// Whether a connecting task will take a load- or store-priority role rather
     /// than a lookup-only role.
     #[cfg(any(feature = "dma", test))]
@@ -1882,6 +1943,40 @@ async fn run_dispatcher(dispatch: Rc<KvDispatcher>, kv: Arc<KvReplay>, shared: A
         for task in dispatch.take_stranded_tasks() {
             fail_task(task, &kv);
         }
+        // `release = "session-sequential"`: the gate holds every request
+        // until it is due, so nothing is claimed ahead or held here.
+        if let Some(ref gate) = kv.sessions {
+            let now = Instant::now();
+            let mut nap = IDLE_SLEEP_MAX;
+            if has_slot {
+                match gate.take(&kv, start, now) {
+                    sessions::Take::Job(job) => {
+                        let slot = dispatch.waiting.borrow_mut().pop_front().unwrap();
+                        slot.complete(Some(job));
+                        continue;
+                    }
+                    sessions::Take::Wait {
+                        next,
+                        reader_behind,
+                    } => {
+                        if reader_behind {
+                            metrics::KV_TRACE_READ_WAITS.increment();
+                            nap = START_POLL;
+                        }
+                        if let Some(next) = next {
+                            nap = nap.min(next.saturating_duration_since(now));
+                        }
+                    }
+                }
+            }
+            // Without a waiting connection there is nothing to hand out:
+            // the next connection to ask wakes the dispatcher, and a release
+            // on this worker does not.
+            dispatch.wake_at.set(has_slot.then(|| now + nap));
+            dispatch_wait(&dispatch, !has_slot, nap).await;
+            dispatch.wake_at.set(None);
+            continue;
+        }
         let mut reader_behind = false;
         if has_slot && pending.is_none() && !exhausted {
             match kv.claim() {
@@ -1920,7 +2015,6 @@ async fn run_dispatcher(dispatch: Rc<KvDispatcher>, kv: Arc<KvReplay>, shared: A
             && (due_in == Some(Duration::ZERO)
                 || !dispatch.returned.borrow().is_empty()
                 || (pending.is_none() && !exhausted));
-        dispatch.wants_slot.set(needs_slot);
         let nap = match due_in {
             Some(d) if !d.is_zero() => d.min(IDLE_SLEEP_MAX),
             // Polled at `START_POLL` until the reader catches up, which
@@ -1928,21 +2022,29 @@ async fn run_dispatcher(dispatch: Rc<KvDispatcher>, kv: Arc<KvReplay>, shared: A
             _ if reader_behind => START_POLL,
             _ => IDLE_SLEEP_MAX,
         };
-        let mut timer = std::pin::pin!(ringline::sleep(nap));
-        std::future::poll_fn(|cx| {
-            if !dispatch.returned.borrow().is_empty() && !dispatch.waiting.borrow().is_empty() {
-                return Poll::Ready(());
-            }
-            if needs_slot && !dispatch.waiting.borrow().is_empty() {
-                return Poll::Ready(());
-            }
-            *dispatch.idle.borrow_mut() = Some(cx.waker().clone());
-            timer.as_mut().poll(cx)
-        })
-        .await;
-        dispatch.wants_slot.set(false);
-        dispatch.idle.borrow_mut().take();
+        dispatch_wait(&dispatch, needs_slot, nap).await;
     }
+}
+
+/// The dispatcher's sleep: for `nap`, until a hand-back with a connection
+/// waiting, until a connection asks when `needs_slot`, or until woken through
+/// `idle`.
+async fn dispatch_wait(dispatch: &KvDispatcher, needs_slot: bool, nap: Duration) {
+    dispatch.wants_slot.set(needs_slot);
+    let mut timer = std::pin::pin!(ringline::sleep(nap));
+    std::future::poll_fn(|cx| {
+        if !dispatch.returned.borrow().is_empty() && !dispatch.waiting.borrow().is_empty() {
+            return Poll::Ready(());
+        }
+        if needs_slot && !dispatch.waiting.borrow().is_empty() {
+            return Poll::Ready(());
+        }
+        *dispatch.idle.borrow_mut() = Some(cx.waker().clone());
+        timer.as_mut().poll(cx)
+    })
+    .await;
+    dispatch.wants_slot.set(false);
+    dispatch.idle.borrow_mut().take();
 }
 
 // ── Connection side ──────────────────────────────────────────────────────
@@ -2259,7 +2361,7 @@ async fn end_request(
         && let Err(failure) =
             del_chunks(client, ctx.kv, inflight, &dead, ctx.pipeline_depth, false).await
     {
-        ctx.kv.fail_counted();
+        ctx.kv.fail_counted(req);
         return Err(failure.reason());
     }
     finish(ctx.kv, ctx.shared, req, lag_ns, o);
@@ -2276,6 +2378,7 @@ fn finish(kv: &KvReplay, shared: &SharedState, req: &Request, lag_ns: Option<u64
     record_outcome(req, o);
     let recorded = shared.phase() == Phase::Running;
     kv.write_row(req, lag_ns, o, recorded);
+    kv.session_over(req, Some(o.ready_ns));
 }
 
 /// Send this worker's queued stores on one connected RESP client until the
@@ -2429,7 +2532,7 @@ async fn drive_tasks<T: TaskTransport>(
                                 .del_chunks(ctx.kv, &mut inflight, &dead, ctx.pipeline_depth)
                                 .await
                         {
-                            ctx.kv.fail_counted();
+                            ctx.kv.fail_counted(&job.req);
                             return Err(failure.reason());
                         }
                         job.complete(ctx.kv, ctx.shared);
@@ -3250,6 +3353,7 @@ impl KvReplay {
         };
         KvReplayResults {
             closed_loop: self.closed_loop(),
+            session_sequential: self.sessions.is_some(),
             speedup: self.speedup,
             write_rule: self.write_rule.as_str(),
             trace_requests: self.trace_requests as u64,
@@ -3453,6 +3557,9 @@ mod tests {
             store_queue: None,
             idle_ttl: None,
             del_dead: Default::default(),
+            release: Default::default(),
+            max_sessions: None,
+            decode_tokens_per_sec: None,
         }
     }
 

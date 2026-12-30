@@ -37,6 +37,12 @@ struct KvConfigOutput {
     kv_bytes_per_token: Option<u64>,
     mla: bool,
     write_rule: &'static str,
+    /// `"timestamp"` or `"session-sequential"`.
+    release: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_sessions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode_tokens_per_sec: Option<f64>,
 }
 
 /// `[workload.trace_replay]` in the config line.
@@ -184,7 +190,7 @@ struct ResultsOutput {
 /// request, in microseconds; `count` is the requests sampled.
 #[derive(Serialize)]
 struct KvReplayOutput {
-    /// "open-loop" or "closed-loop".
+    /// "open-loop", "session-sequential" or "closed-loop".
     timing: &'static str,
     speedup: f64,
     write_rule: &'static str,
@@ -326,6 +332,9 @@ fn config_output(config: &Config) -> ConfigOutput {
             kv_bytes_per_token: kv.kv_bytes_per_token,
             mla: kv.mla,
             write_rule: kv.write_rule.as_str(),
+            release: kv.release.as_str(),
+            max_sessions: kv.max_sessions,
+            decode_tokens_per_sec: kv.decode_tokens_per_sec,
         }),
         trace_replay: trace.map(|t| TraceConfigOutput {
             trace: t.trace.display().to_string(),
@@ -623,7 +632,9 @@ mod tests {
         assert_eq!(r["speedup"], 10.0);
         assert_eq!(r["kv_bytes_per_token"], 256);
         assert_eq!(r["write_rule"], "set-from-miss");
+        assert_eq!(r["release"], "timestamp");
         assert!(r.get("model_config").is_none(), "{kv}");
+        assert!(r.get("max_sessions").is_none(), "{kv}");
     }
 
     /// Each distribution's `count` is the number of samples it holds. A load
@@ -633,6 +644,7 @@ mod tests {
     fn kv_distribution_counts_are_their_sample_counts() {
         let kv = KvReplayResults {
             closed_loop: true,
+            session_sequential: false,
             speedup: 0.0,
             write_rule: "set-from-miss",
             trace_requests: 3,

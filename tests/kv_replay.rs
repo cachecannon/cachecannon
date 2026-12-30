@@ -226,6 +226,9 @@ fn kv_replay_rejects_a_hybrid_model() {
             store_queue: None,
             idle_ttl: None,
             del_dead: Default::default(),
+            release: Default::default(),
+            max_sessions: None,
+            decode_tokens_per_sec: None,
         };
         cachecannon::kvreplay::geometry(&cfg).unwrap();
         std::fs::remove_file(&dense).unwrap();
@@ -3495,6 +3498,230 @@ fn kv_replay_del_dead_a_dropped_store_ends_its_session() {
                 first_op(&server, "DEL", 3).conn,
                 first_op(&server, "EXISTS", 3).conn,
                 "{arm}: the dropped store's DEL not on its lookup connection"
+            );
+        },
+    );
+}
+
+// ── release = "session-sequential" ───────────────────────────────────────
+
+/// When the server received the first `cmd` of `chunk`.
+fn op_at(server: &Server, cmd: &str, chunk: u64) -> std::time::Instant {
+    first_op(server, cmd, chunk).at
+}
+
+/// `[workload.kv_replay]` lines for a session-sequential replay at
+/// `speedup`, with a request timeout long enough for the held SETs.
+fn session_sequential(speedup: u32, store: &str) -> String {
+    format!(
+        "{}release = \"session-sequential\"\nspeedup = {speedup}\n\
+         connection.request_timeout = \"10s\"",
+        store_arm(store)
+    )
+}
+
+/// A session's next request starts only once its previous one has finished,
+/// its SETs answered, on whichever connection stored them. Request 1's SET
+/// is held 700 ms; requests 2 and 3, 100 ms later each in the trace, wait
+/// for it, while session 2 runs meanwhile.
+#[test]
+fn kv_replay_session_sequential_never_overlaps_a_sessions_requests() {
+    common::kv::isolated_arms(
+        "kv_replay_session_sequential_never_overlaps_a_sessions_requests",
+        &["inline", "store_connections", "vllm"],
+        |arm| {
+            let hold = Duration::from_millis(700);
+            let server = Server::with_hooks(Hooks {
+                delay_set: Some((key(1, 0), hold)),
+                ..Default::default()
+            });
+            let trace = [
+                session_request_at(1, 1, 0, &[1]),
+                session_request_at(2, 2, 0, &[10]),
+                session_request_at(3, 1, 100, &[1, 2]),
+                session_request_at(4, 1, 200, &[1, 2, 3]),
+            ];
+            let rows = replay_on(&server, &trace, &session_sequential(1, arm), 3);
+            assert_eq!(rows.len(), 4, "{arm}: {rows:?}");
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 0, "{arm}");
+            // Request 3's lookup comes after request 1's SET was answered,
+            // and request 4's after request 3's last SET was received.
+            let set1_answered = op_at(&server, "SET", 1) + hold;
+            assert!(
+                op_at(&server, "EXISTS", 2) >= set1_answered,
+                "{arm}: request 3 looked up before request 1 stored"
+            );
+            assert!(
+                op_at(&server, "EXISTS", 3) > op_at(&server, "SET", 2),
+                "{arm}: request 4 looked up before request 3 stored"
+            );
+            // Session 2 did not wait for session 1.
+            assert!(
+                op_at(&server, "EXISTS", 10) < set1_answered,
+                "{arm}: session 2 waited for session 1"
+            );
+            assert!(rows.iter().all(|r| r.lag_ns.is_some()), "{arm}: {rows:?}");
+        },
+    );
+}
+
+/// The gap between two requests of a session runs from the end of the
+/// first: request 2 is 400 ms after request 1 in the trace, and request 1's
+/// SET is held 600 ms, so request 2 looks up at least 1 s after that SET
+/// arrived. Released from request 1's start it would be 400 ms; at the end
+/// with no gap, 600 ms.
+#[test]
+fn kv_replay_session_sequential_gap_runs_from_the_previous_requests_end() {
+    common::kv::isolated(
+        "kv_replay_session_sequential_gap_runs_from_the_previous_requests_end",
+        || {
+            let hold = Duration::from_millis(600);
+            let server = Server::with_hooks(Hooks {
+                delay_set: Some((key(1, 0), hold)),
+                ..Default::default()
+            });
+            let trace = [
+                session_request_at(1, 1, 0, &[1]),
+                session_request_at(2, 1, 400, &[2]),
+            ];
+            let rows = replay_on(&server, &trace, &session_sequential(1, "inline"), 2);
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            let d = op_at(&server, "EXISTS", 2).duration_since(op_at(&server, "SET", 1));
+            assert!(
+                d >= Duration::from_millis(1000),
+                "request 2 looked up {d:?} after request 1's SET arrived"
+            );
+            // Its lag is counted from that due time, not from its timestamp:
+            // a lag over the 600 ms hold would mean it was.
+            let r2 = rows.iter().find(|r| r.req_id == 2).unwrap();
+            assert!(
+                r2.lag_ns.unwrap() < hold.as_nanos() as u64,
+                "request 2's lag {:?}",
+                r2.lag_ns
+            );
+        },
+    );
+}
+
+/// `speedup` divides both a session's first timestamp and its gaps. At
+/// speedup 4, session 2's first request (at 2 s) is due at 500 ms, and
+/// request 2's 2 s gap after request 1 is 500 ms after request 1's SET (held
+/// 300 ms) is answered: 800 ms after it arrived. Unscaled it would be 2.3 s.
+#[test]
+fn kv_replay_session_sequential_speedup_scales_the_gap() {
+    common::kv::isolated(
+        "kv_replay_session_sequential_speedup_scales_the_gap",
+        || {
+            let hold = Duration::from_millis(300);
+            let server = Server::with_hooks(Hooks {
+                delay_set: Some((key(1, 0), hold)),
+                ..Default::default()
+            });
+            let trace = [
+                session_request_at(1, 1, 0, &[1]),
+                session_request_at(2, 1, 2000, &[2]),
+                session_request_at(3, 2, 2000, &[3]),
+            ];
+            let rows = replay_on(&server, &trace, &session_sequential(4, "inline"), 2);
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            let d = op_at(&server, "EXISTS", 2).duration_since(op_at(&server, "SET", 1));
+            assert!(
+                d >= Duration::from_millis(800) && d < Duration::from_millis(1600),
+                "request 2 looked up {d:?} after request 1's SET arrived, expected 800 ms \
+                 and well below 2.3 s"
+            );
+            let first = op_at(&server, "EXISTS", 3).duration_since(op_at(&server, "EXISTS", 1));
+            assert!(
+                first >= Duration::from_millis(400) && first < Duration::from_millis(1500),
+                "session 2 started {first:?} after session 1, expected about 500 ms"
+            );
+        },
+    );
+}
+
+/// A request that fails, its connection closed at its SET or its SET timed
+/// out, releases its session's next request all the same, and the run
+/// finishes.
+#[test]
+fn kv_replay_session_sequential_failed_request_does_not_stall_its_session() {
+    common::kv::isolated_arms(
+        "kv_replay_session_sequential_failed_request_does_not_stall_its_session",
+        &["inline", "store_connections", "vllm", "timeout"],
+        |arm| {
+            let (hooks, kv_toml) = if arm == "timeout" {
+                (
+                    Hooks {
+                        delay_set: Some((key(1, 0), Duration::from_secs(3))),
+                        ..Default::default()
+                    },
+                    "release = \"session-sequential\"\nspeedup = 1\n\
+                     connection.request_timeout = \"500ms\""
+                        .to_string(),
+                )
+            } else {
+                (
+                    Hooks {
+                        close_on_set: Some(key(1, 0)),
+                        ..Default::default()
+                    },
+                    session_sequential(1, arm),
+                )
+            };
+            let server = Server::with_hooks(hooks);
+            let trace = [
+                session_request_at(1, 1, 0, &[1]),
+                session_request_at(2, 2, 50, &[10]),
+                session_request_at(3, 1, 100, &[2]),
+                session_request_at(4, 1, 200, &[3]),
+            ];
+            let started = std::time::Instant::now();
+            let rows = replay_on(&server, &trace, &kv_toml, 3);
+            let took = started.elapsed();
+            let mut ids: Vec<u64> = rows.iter().map(|r| r.req_id).collect();
+            ids.sort();
+            assert_eq!(ids, [2, 3, 4], "{arm}: {rows:?}");
+            assert_eq!(metrics::KV_REQUESTS_FAILED.value(), 1, "{arm}");
+            assert!(
+                op_at(&server, "EXISTS", 2) > op_at(&server, "SET", 1),
+                "{arm}: request 3 looked up before request 1 failed"
+            );
+            assert!(took < RUN_BOUND, "{arm}: the run took {took:?}");
+        },
+    );
+}
+
+/// `max_sessions = 1`: session 2, whose first request is between session
+/// 1's two in the trace, starts only once session 1's last request has
+/// stored.
+#[test]
+fn kv_replay_session_sequential_max_sessions_admits_in_trace_order() {
+    common::kv::isolated(
+        "kv_replay_session_sequential_max_sessions_admits_in_trace_order",
+        || {
+            let server = Server::with_hooks(Hooks {
+                delay_set: Some((key(1, 0), Duration::from_millis(300))),
+                ..Default::default()
+            });
+            let trace = [
+                session_request_at(1, 1, 0, &[1]),
+                session_request_at(2, 2, 50, &[10]),
+                session_request_at(3, 3, 60, &[20]),
+                session_request_at(4, 1, 100, &[2]),
+            ];
+            let rows = replay_on(
+                &server,
+                &trace,
+                &format!("{}\nmax_sessions = 1", session_sequential(1, "inline")),
+                3,
+            );
+            assert_eq!(rows.len(), 4, "{rows:?}");
+            assert!(
+                op_at(&server, "EXISTS", 10) > op_at(&server, "SET", 2),
+                "session 2 started before session 1 ended"
+            );
+            assert!(
+                op_at(&server, "EXISTS", 20) > op_at(&server, "SET", 10),
+                "session 3 started before session 2 ended"
             );
         },
     );

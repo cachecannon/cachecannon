@@ -2077,6 +2077,9 @@ mod tests {
             store_queue: None,
             idle_ttl: None,
             del_dead: Default::default(),
+            release: Default::default(),
+            max_sessions: None,
+            decode_tokens_per_sec: None,
         };
         let kv = super::KvReplay::load(&kv_cfg).unwrap();
         std::fs::remove_file(&path).unwrap();

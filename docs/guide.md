@@ -526,6 +526,17 @@ not counted in `no_full_chunk`.
   `connections` is the most that can be in flight. A request that starts late
   because none was free, or because the generator fell behind, starts at once
   and `schedule_lag` records by how much: read it before the other numbers.
+- **Session-sequential** (`release = "session-sequential"`, `speedup > 0`):
+  a session's first request is due at its trace time divided by `speedup`,
+  and each later one its trace gap divided by `speedup` after the previous
+  request of its session finished (its SETs answered). This is the timing a
+  trace whose timestamps assume zero serving latency needs, such as the
+  LMCache agentic dataset's (`cachesim convert -f lmcache-agentic`); without
+  it a session's requests can overlap. `max_sessions` caps the sessions
+  running at once, and `decode_tokens_per_sec` adds a decode time per
+  request; without it the release is gaps only, which shrinks the working set
+  the store sees against an engine that spends time generating each response.
+  `docs/reference.md` "Session-sequential release" has the rules.
 - **Closed loop** (`speedup = 0`): every connection starts its next trace
   request as soon as its previous one finished, so `connections` is the
   concurrency. Trace timestamps are ignored. Results say `"timing":
