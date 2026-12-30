@@ -9,7 +9,7 @@
   Decision 2: `[workload.kv_replay] idle_ttl` sends a per-workload idle TTL.
   Measuring it on a server is a NO-GO, from an offline simulation of three of
   the traces. A DEL of a session's dead objects passed its offline rule on one
-  cell; no option exists yet.
+  cell; `[workload.kv_replay] del_dead` sends it. No server has been measured.
   Decision 3: the LMCache agentic dataset converts with session-sequential
   timestamps (pelikan-io/cachesim#39); `kv_replay` has no mode that honours
   them yet.
@@ -196,7 +196,7 @@ These are functional checks at 4 KiB objects with no capacity limit, not a
 capacity study; object size does not change which chunks hit when nothing
 is evicted.
 
-## Decision 2: session-aware replay (idle TTL: option added, NO-GO for a server measurement from an offline simulation; session-end DEL: offline GO on one cell, option not built)
+## Decision 2: session-aware replay (idle TTL: option added, NO-GO for a server measurement from an offline simulation; session-end DEL: offline GO on one cell, option added)
 
 Considered, in two parts:
 
@@ -316,6 +316,61 @@ either week) was met, so a `kv_replay` option is proposed, to be measured
 against Valkey and compared with the model at the same `speedup`. No server has
 been measured. Reopen the exact-LRU case only with a trace that marks a session
 end or an invalidation as permanent.
+
+`[workload.kv_replay] del_dead` sends these DELs (2026-12-29): `"session-end"`,
+or `"session-end+divergence"`. A version 1 kvtrace file carries `session_id`
+and the chunks but not `step` or `transition`, so the replay derives both
+events from the trace. A session's last request is found by a scan at load,
+and a request diverges when its chunks do not extend every chunk of its
+session's previous request. Before the option was built, the simulator was
+re-run with that rule in place of `transition = 'mutation'`
+(`assets/2026-12-21-kv-trace-sessions/del-sim-derived.rs`, arm `5-derived`;
+outputs in `assets/2026-12-21-kv-trace-sessions/results/`), at 1% of week
+2026-06-07 (508 chunks), sampled eviction, 20 seeds:
+
+| keys sampled | session end + mutation | session end + derived divergence | difference, paired |
+|---|---|---|---|
+| uniformly | 71.786% (+4.491 pp, SE 0.046) | 72.160% (+4.865 pp, SE 0.044) | +0.374 pp, SE 0.034 |
+| by bucket | 71.125% (+6.169 pp, SE 0.065) | 71.652% (+6.695 pp, SE 0.064) | +0.527 pp, SE 0.043 |
+
+The derived rule diverges at 223 of the 253 mutations (the other 30 change no
+chunk, so the mutation arm deletes nothing at them either) and at 35 of the 50
+switches; no append diverges on this week. Every mutation's step-1 request is
+its session's previous request in trace order. So the derived rule is the
+mutation rule plus those switches.
+
+The rule set before this run was to build the option if the derived arm was
+within 0.5 pp of the mutation arm. With keys sampled uniformly it is
+(+0.374 pp); with keys sampled by bucket it is not (+0.527 pp). The derived
+rule was kept all the same: it deletes everything the mutation rule does,
+plus at those switches, and the difference is a gain, not a loss. The derived
+arm was run on week 2026-06-07 at 1% of the distinct chunks only.
+
+The replay tracks live sessions in trace order, as requests are claimed, and
+decides each group of DELs (a session's end, or one divergence) just before
+sending the first of them; `docs/guide.md` ("Deleting dead
+chunks") gives the order on the server. It has been tested against the mock
+server in `tests/kv_replay.rs` and, on 58 requests of six sessions of week
+2026-06-07, closed loop on one connection, against Valkey 8.1.1 on loopback
+with no `maxmemory`. There, each setting's GETs, SETs, objects removed and keys
+left equalled the simulator's unbounded run: 1,639 keys left with the option
+off and 0 with either DEL setting, which both removed 1,713 objects (676 of
+them at a divergence with `"session-end+divergence"`).
+Config load refuses it under `[resp] module = "largeobj"` and
+`protocol = "dma"`, where whether a plain `DEL` removes the modules' objects
+has not been checked.
+
+Reproduce (prepared week as in
+[2026-12-29-session-end-del.md](2026-12-29-session-end-del.md), "Reproduce";
+`$A` the assets directory above):
+
+```sh
+rustc -O --edition 2021 -o $J/del-sim-derived $A/del-sim-derived.rs; cd $J/prep
+E7=w0607=w0607.dsim:1781395200000
+MODELS=sampled MIN_PCT=1 MAX_PCT=1 $J/del-sim-derived matrix derived-w0607-uniform.csv $E7:derived
+BUCKET_SAMPLES=1 MODELS=sampled MIN_PCT=1 MAX_PCT=1 $J/del-sim-derived matrix derived-w0607-bucket.csv $E7:derived
+$J/del-sim-derived classify $E7 > derived-w0607-classify.txt
+```
 
 Run any TTL open loop. A request is due at its trace time divided by `speedup`
 (`src/kvreplay.rs`), so `idle_ttl` is in trace time and the server is sent

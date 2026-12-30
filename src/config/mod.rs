@@ -508,6 +508,11 @@ pub struct KvReplay {
     /// no EXPIRE.
     #[serde(default, with = "humantime_serde_option")]
     pub idle_ttl: Option<Duration>,
+    /// DEL a session's dead chunks: at the end of the session, and with
+    /// `"session-end+divergence"` also when a request does not extend its
+    /// session's previous request. Default `"off"`. See `crate::kvreplay`.
+    #[serde(default)]
+    pub del_dead: KvDelDead,
 }
 
 impl KvReplay {
@@ -595,6 +600,44 @@ impl KvWriteRule {
             Self::SetFromMiss => "set-from-miss",
             Self::InsertIfAbsent => "insert-if-absent",
         }
+    }
+}
+
+/// Which dead chunks a KV replay DELs (`del_dead`). A session is live from
+/// its first to its last request in the trace.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub enum KvDelDead {
+    /// No DEL.
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    /// When a session has ended, DEL the chunks it touched that no live
+    /// session has touched.
+    #[serde(rename = "session-end")]
+    SessionEnd,
+    /// `SessionEnd`, and at a request whose chunks do not extend every
+    /// chunk of its session's previous request, DEL that request's chunks
+    /// past the prefix the two share that no other live session has touched.
+    #[serde(rename = "session-end+divergence")]
+    SessionEndDivergence,
+}
+
+impl KvDelDead {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::SessionEnd => "session-end",
+            Self::SessionEndDivergence => "session-end+divergence",
+        }
+    }
+
+    pub fn is_on(self) -> bool {
+        self != Self::Off
+    }
+
+    /// DEL at a divergence too.
+    pub fn divergence(self) -> bool {
+        self == Self::SessionEndDivergence
     }
 }
 
@@ -1708,6 +1751,17 @@ impl Config {
                 return bad("idle_ttl cannot be combined with protocol = \"dma\"");
             }
         }
+        if kv.del_dead.is_on() {
+            // The module stores objects under `BLOB.TCP_SET`; whether a plain
+            // DEL removes them is unchecked.
+            if self.resp.module == RespModule::LargeObj {
+                return bad("del_dead cannot be combined with [resp] module = \"largeobj\"");
+            }
+            // The DMA load- and store-priority connections have no DEL.
+            if self.target.protocol == Protocol::Dma {
+                return bad("del_dead cannot be combined with protocol = \"dma\"");
+            }
+        }
         if self.target.cluster || self.target.endpoints.len() > 1 {
             return bad(
                 "needs a single endpoint; cluster and multi-endpoint routing are not supported",
@@ -2263,6 +2317,37 @@ mod validation_tests {
         }
         // The same module without idle_ttl loads.
         kv_config("kv_bytes_per_token = 4", "[resp]\nmodule = \"largeobj\"").unwrap();
+    }
+
+    #[test]
+    fn kv_replay_del_dead_names() {
+        let mode = |kv: &str| {
+            kv_config(&format!("kv_bytes_per_token = 4\n{kv}"), "")
+                .map(|c| c.workload.kv_replay.unwrap().del_dead)
+        };
+        assert_eq!(mode("").unwrap(), KvDelDead::Off);
+        assert_eq!(mode("del_dead = \"off\"").unwrap(), KvDelDead::Off);
+        assert_eq!(
+            mode("del_dead = \"session-end\"").unwrap(),
+            KvDelDead::SessionEnd
+        );
+        assert_eq!(
+            mode("del_dead = \"session-end+divergence\"").unwrap(),
+            KvDelDead::SessionEndDivergence
+        );
+        // Closed loop is accepted: the order DELs follow is trace order.
+        mode("speedup = 0\ndel_dead = \"session-end\"").unwrap();
+        assert!(mode("del_dead = \"on\"").is_err());
+        let err = kv_config(
+            "kv_bytes_per_token = 4\ndel_dead = \"session-end+divergence\"",
+            "[resp]\nmodule = \"largeobj\"",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("del_dead cannot be combined with [resp] module = \"largeobj\""),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3412,6 +3497,19 @@ mod append_config_tests {
             "{err}"
         );
         dma_kv_config("speedup = 1").unwrap();
+    }
+
+    #[cfg(feature = "dma")]
+    #[test]
+    fn kv_replay_over_dma_refuses_del_dead() {
+        let err = dma_kv_config("speedup = 1\ndel_dead = \"session-end\"")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("del_dead cannot be combined with protocol = \"dma\""),
+            "{err}"
+        );
+        dma_kv_config("speedup = 1\ndel_dead = \"off\"").unwrap();
     }
 
     #[cfg(feature = "dma")]

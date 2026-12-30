@@ -1,0 +1,7 @@
+# w0607: transition,no_prev,extends,diverges,candidate_chunks
+null,80,0,0,0
+append,0,6476,0,0
+mutation,0,30,223,28606
+switch,0,15,35,4840
+other,0,0,0,0
+# mutation with step-1 request: 253; of which step-1 == previous in trace order: 253

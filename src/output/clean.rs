@@ -576,6 +576,19 @@ impl OutputFormatter for CleanFormatter {
                     );
                 }
             }
+            if kv.del_dead_on() {
+                println!(
+                    "{}         {} {} DELs ({} at a divergence), {} objects removed, {} errors, \
+                     {} skipped",
+                    self.cyan("del"),
+                    kv.del_dead,
+                    format_count(kv.dels),
+                    format_count(kv.dels_divergence),
+                    format_count(kv.dels_removed),
+                    format_count(kv.del_errors),
+                    format_count(kv.dels_skipped)
+                );
+            }
             println!(
                 "{}",
                 format_latency_row(&self.cyan(&pad_name("ready")), &kv.ready_time)
