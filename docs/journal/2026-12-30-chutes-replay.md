@@ -53,14 +53,15 @@ failed on their first run, with the host's 1-minute load average at 113 after
 the first and 185 after the second, on 32 hardware threads: `--test
 trace_replay -- --test-threads=1` 4 of its tests, `--test kv_replay --
 --test-threads=1` 43 of 69. 46 of those 47 failures were `io_uring_setup`
-returning `ENOMEM` when the test's runtime set up its rings, the
-host condition described under "Launch" below; the other
+returning `ENOMEM` when the test's runtime set up its rings, the host
+condition described under "Launch" below; the other
 (`kv_replay_streams_a_trace_longer_than_the_read_ahead`) ran its 20,000
 requests past the test's 30 s bound. Each failed test was then rerun alone
 (`--exact`), up to 9 times, and every one of the 47 passed: 25 on the first
-rerun, the rest after 1 to 8 more runs. Every failed rerun but two was the same
-`ENOMEM`. Of the other two, `kv_replay_streams_a_trace_longer_than_the_read_ahead`
-again exceeded its 30 s bound on its first rerun, and
+rerun, the rest after 1 to 8 more runs. Every failed rerun but two was the
+same `ENOMEM`. Of the other two,
+`kv_replay_streams_a_trace_longer_than_the_read_ahead` again exceeded its 30 s
+bound on its first rerun, and
 `kv_replay_store_connections_take_stores_off_the_lookup_path` recorded only
 one of its two requests on one run; both passed on the next run alone. The
 whole binaries were not rerun to a clean pass.
@@ -164,17 +165,18 @@ run, not of the trace). The release binary was built at 7e0683f.
 with `ENOMEM` for ringline's default rings (4,096 submission and 65,536
 completion entries, `IORING_SETUP_SQE128 | IORING_SETUP_CQE32`). The run's
 first 11 launches failed in ring setup, before any trace request was sent, and
-the 12th started. 2026-12-15-ring-setup-enomem describes a kernel bug with this
-symptom: setup fails when no contiguous 4 MiB block is free, however much
+the 12th started. 2026-12-15-ring-setup-enomem describes a kernel bug with
+this symptom: setup fails when no contiguous 4 MiB block is free, however much
 memory is free, and v7.2.12 does not have the fix. `/proc/buddyinfo`, read
 between two failed launches, showed no free 4 MiB block in the Normal zone and
-31 in the DMA zones. The failing allocation was not traced, so the match is not
-proven. `RLIMIT_MEMLOCK` is not the cause: plain rings set up under a soft
-limit of 0, and ringline's error did not name the limit. Valkey was flushed and
-its statistics reset before each of these 12 launches. Before them, 21 launches
-had failed the same way and one had started; that one was stopped and
-discarded, because a second retry loop flushed Valkey under it. Two short
-diagnostic launches were also discarded.
+31 in the DMA zones. The failing allocation was not traced, so the match is
+not proven. `RLIMIT_MEMLOCK` is not the cause: plain rings set up under a soft
+limit of 0, and ringline's error did not name the limit. Valkey was flushed
+and its statistics reset before each of these 12 launches. Before them, 21
+launches with the same settings had failed the same way and one had started;
+that one was stopped and discarded, because a second retry loop flushed Valkey
+under it. Several diagnostic launches, two of which started, were also
+discarded.
 
 | | prediction or bound | measured |
 |---|---|---|
@@ -191,19 +193,19 @@ diagnostic launches were also discarded.
 bound script's per-request output on `req_id`: every request appears once,
 with the trace's `input_tokens` and chunk count. Every key matched `kv:` plus
 16 hex digits with the low 16 bits zero. Valkey 8.1.13 reported 0 evicted and
-0 expired keys, `keyspace_misses` 60,985 (equal to the SETs, as `set-from-miss`
-stores exactly the chunks its lookup missed), 0 rejected or failed calls, and
-301.78 MiB used, about 5.2 KB per key (the estimate of 250 MiB was low).
-`kv_requests_failed`, `request_errors`, `request_timeouts`, `kv_get_nil`,
-`kv_stores_dropped`, `connections_failed` and the `disconnects_*` counters
-were 0, as were ringline's `sqe_submit_failures`, `push_retry_waits`,
-`cq_overflow` and `cqe_dropped`. ringline's `pool` group
+0 expired keys, `keyspace_misses` 60,985 (equal to the SETs, as
+`set-from-miss` stores exactly the chunks its lookup missed), 0 rejected or
+failed calls, and 301.78 MiB used, about 5.2 KB per key (the estimate of 250
+MiB was low). `kv_requests_failed`, `request_errors`, `request_timeouts`,
+`kv_get_nil`, `kv_stores_dropped`, `connections_failed` and the
+`disconnects_*` counters were 0, as were ringline's `sqe_submit_failures`,
+`push_retry_waits`, `cq_overflow` and `cqe_dropped`. ringline's `pool` group
 (`send_exhausted`, `standalone_tasks_exhausted`) has no column in the
 recording. A counter group has no value until one of its counters is first
 incremented, so none of them had been by the last snapshot. The maximum
-schedule lag was 1,081 ms; 198 requests started more than 100 ms late. The
-host's 1-minute load average, sampled seven times during the effort but not
-during the replay, was between 109 and 242 on 32 hardware threads.
+schedule lag was 1,081 ms; 198 requests started more than 100 ms late. Seven
+readings of the host's 1-minute load average, none taken during the replay,
+were between 109 and 242 on 32 hardware threads.
 
 ### Verdicts
 
