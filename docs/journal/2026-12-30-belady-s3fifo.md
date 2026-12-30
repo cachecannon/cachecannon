@@ -6,7 +6,7 @@
   1.9–25.2 pp of chunk hit ratio above exact LRU on the four Bailian traces at
   1,024 chunks and at 0.5–5% of distinct chunks. Almost none of that gap is touch
   order. On the FreeInference weeks, touch order is most of the gap at 1% and
-  below. At 2% and above, Belady leaves at most 0.45 pp over tail-to-head LRU.
+  below. At 2% and above, Belady leaves at most 0.451 pp over tail-to-head LRU.
   S3-FIFO beats LRU on traceB by +8.056 pp at 1,024 chunks and by +1.039 to +7.171
   pp at 0.5–5%. Gate-only write refusal loses there. Neither S3-FIFO nor gate-only
   write refusal captures much of traceA's gap.
