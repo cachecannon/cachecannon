@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version 1 trace replays as before.
 
 ### Changed
+- The kv_replay dispatcher's sleep under `release = "session-sequential"` moved into a function of
+  its own (`session_wait_on`), so that tests drive it: tests now fail if the sleep stops clearing
+  its release flag, if the dispatcher stops setting the wakeup a release is measured against, or if
+  a request ending stops waking the dispatcher. No change of behaviour.
 - `[workload.kv_replay] requests_out` has three more columns at the end of each row:
   `local_chunks`, `gpu_skip_chunks` and `exists` (the `EXISTS` the request sent). For a version 1
   trace the first two are 0. A script that reads columns by position keeps working; one that
