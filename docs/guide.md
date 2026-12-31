@@ -681,8 +681,9 @@ sends its own EXISTS.
   v0.22.0 (0b3ba88) and v0.31.0 (db9527a), `TieringOffloadingManager.lookup`
   queues a promotion (`_initiate_promotion`) whenever it finds a chunk only on
   a secondary tier and the primary tier has room for it, for any waiting
-  request it looks up, scheduled next or not. At v0.36.0 (770a0d5) `lookup` is discovery-only and `commit_hits`
-  queues the promotion while the request is considered for scheduling
+  request it looks up, scheduled next or not. At v0.36.0 (770a0d5) `lookup`
+  is discovery-only and `commit_hits` queues the promotion while the request
+  is considered for scheduling
   ([vllm#73187](https://github.com/vllm-project/vllm/pull/73187)); committed
   chunks are pinned
   ([vllm#71363](https://github.com/vllm-project/vllm/pull/71363)), but
@@ -691,7 +692,8 @@ sends its own EXISTS.
   promoted again. On SCBench with a fork of vLLM v0.22, arXiv 2609.11744
   measured 3.4 TB read from disk by vLLM's tiering against 85 GB by
   py-kvcache; it measured no later version. On vLLM main at 67984f1, which
-  has both changes, [vllm#67052](https://github.com/vllm-project/vllm/pull/67052)
+  has both changes,
+  [vllm#67052](https://github.com/vllm-project/vllm/pull/67052)
   reports 506 of 4,228 promoted chunks evicted unread, and 506 repeat
   allocations, with a 24 MB CPU tier. The issue
   ([vllm#49902](https://github.com/vllm-project/vllm/issues/49902)) was
