@@ -114,10 +114,10 @@ webpki-roots = "1"
 # Request-level KV-cache traces, model geometry and the request-to-object
 # mapping (`[workload.kv_replay]`). Pinned to a commit of pelikan-io/cachesim
 # main; `hf-fetch` (an HTTP client for Hugging Face) is off.
-kvtrace = { git = "https://github.com/pelikan-io/cachesim", rev = "97a53a32ac72c5583c23e2f3e2a5f22e83dc6fe0", default-features = false }
+kvtrace = { git = "https://github.com/pelikan-io/cachesim", rev = "e85f1d0c219f9b7483ee2b131b3166fe0ac0950c", default-features = false }
 # Object-level cache traces (`[workload.trace_replay]`), from the same
 # cachesim commit; the importers (`import`) are off.
-cachetrace = { git = "https://github.com/pelikan-io/cachesim", rev = "97a53a32ac72c5583c23e2f3e2a5f22e83dc6fe0", default-features = false }
+cachetrace = { git = "https://github.com/pelikan-io/cachesim", rev = "e85f1d0c219f9b7483ee2b131b3166fe0ac0950c", default-features = false }
 
 # Rate limiting
 ratelimit = "2.0.0"

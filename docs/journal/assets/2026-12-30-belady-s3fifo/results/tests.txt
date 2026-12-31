@@ -1,0 +1,14 @@
+
+running 9 tests
+test tests::closure_tracker_counts ... ok
+test tests::lru_orders ... ok
+test tests::s3fifo_ghost_hit_goes_to_main ... ok
+test tests::fixed_case_two_hits ... ok
+test tests::s3fifo_scan_resistance_and_ghost ... ok
+test tests::gate_only_suppresses_while_on ... ok
+test tests::unbounded_all_arms_equal ... ok
+test tests::belady_equals_brute_force_on_random_trees ... ok
+test tests::belady_bounds_every_arm_on_larger_trees ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+

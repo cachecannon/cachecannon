@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `kvtrace.converter.timing = session-sequential`, replayed with `release = "timestamp"` (the
   default), logs a warning. The JSON config line gains `release`, and `max_sessions` and
   `decode_tokens_per_sec` when set, and the results' `timing` reads `"session-sequential"`.
-  `"timestamp"` sends the same requests at the same times as before.
+  `"timestamp"` sends the same requests at the same times as before. (#340)
 - `[workload.kv_replay] del_dead` deletes chunks no live session needs. `"session-end"`: once a
   session's last request in the trace has been claimed and its requests' SETs are answered, the
   replay sends `DEL` for every object of the chunks the session touched that no live session has
@@ -90,6 +90,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a kvtrace version 1 request trace that `[workload.kv_replay]` replays as it is. The request
   format and `cachetrace` are unchanged, so neither `kv_replay` nor `trace_replay` behaves
   differently. (#328)
+- `kvtrace` and `cachetrace` come from cachesim e85f1d0 (was 97a53a3). Those commits add kvtrace's
+  converters for the LMCache agentic dataset (`cachesim convert -f lmcache-agentic`) and for
+  PrefixSim's `lcp` block traces (`cachesim convert -f lcp`, the Chutes and FreeInference traces of
+  harvardMadsys/2026_prefixcache). Both write a kvtrace version 1 request trace that
+  `[workload.kv_replay]` replays as it is. Their new dependencies (a chat-template engine, a
+  tokenizer, zstd) sit behind kvtrace features that cachecannon leaves off, and nothing under
+  `cachetrace` changed, so neither `kv_replay` nor `trace_replay` behaves differently. (#341)
 
 ### Security
 - hdf5-metno is updated from 0.13.0 to 0.15.5 for RUSTSEC-2026-0719 (stack buffer overflow in
