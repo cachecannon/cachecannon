@@ -1,0 +1,15 @@
+b1 reqs=6859 mean_by_req=516.3 mean_by_req_after60s=516.9 mean_by_chunk=515.7
+b2 reqs=6859 mean_by_req=438.8 mean_by_req_after60s=439.3 mean_by_chunk=467.2
+b3 reqs=6859 mean_by_req=402.6 mean_by_req_after60s=402.3 mean_by_chunk=429.0
+b4 reqs=6859 mean_by_req=516.2 mean_by_req_after60s=516.9 mean_by_chunk=515.6
+b5 reqs=6859 mean_by_req=438.8 mean_by_req_after60s=439.2 mean_by_chunk=467.3
+b6 reqs=6859 mean_by_req=402.9 mean_by_req_after60s=402.5 mean_by_chunk=429.4
+b7 reqs=6859 mean_by_req=516.2 mean_by_req_after60s=516.8 mean_by_chunk=515.5
+b8 reqs=6859 mean_by_req=516.3 mean_by_req_after60s=516.9 mean_by_chunk=515.7
+b10 reqs=6859 mean_by_req=439.0 mean_by_req_after60s=439.5 mean_by_chunk=467.7
+b9 reqs=6859 mean_by_req=402.9 mean_by_req_after60s=402.5 mean_by_chunk=429.4
+b11 reqs=6859 mean_by_req=439.2 mean_by_req_after60s=439.7 mean_by_chunk=467.5
+b12 reqs=6859 mean_by_req=404.0 mean_by_req_after60s=403.7 mean_by_chunk=430.2
+u1 reqs=6859 mean_by_req=21787.5 mean_by_req_after60s=22308.4 mean_by_chunk=20595.9
+u3 reqs=6859 mean_by_req=587.3 mean_by_req_after60s=589.6 mean_by_chunk=623.3
+u2 reqs=6859 mean_by_req=1097.9 mean_by_req_after60s=1106.7 mean_by_chunk=1187.0
