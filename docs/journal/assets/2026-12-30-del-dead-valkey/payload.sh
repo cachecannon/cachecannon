@@ -1,9 +1,9 @@
 # Guest payload: kv_replay del_dead arms against Valkey, FreeInference week
-# 2026-06-07. gen_spec prepends two lines:
+# 2026-06-07. The job spec prepends two lines:
 #   CALIBRATE=0|1   measure Valkey's bytes per key and write maxmem.auto
 #   RUNS="label:arm:maxmemory:duration_s ..."   arm 1 off, 2 session-end,
 #        3 session-end+divergence; maxmemory 0 (none), auto, or bytes
-# The analysis heredoc below is filled with analyze.py by gen_spec.
+# The analysis heredoc below is filled with analyze.py when the job spec is built.
 set -uo pipefail
 J=/tmp/job
 mkdir -p $J/raw $J/conv $J/runs $J/bin $J/analysis
@@ -45,7 +45,7 @@ stop_valkey() { kill "$VPID" 2>/dev/null; wait "$VPID" 2>/dev/null || true; }
   set -euo pipefail
   echo "Start UTC: $(date -u +%FT%TZ)"
   echo "CALIBRATE=$CALIBRATE RUNS=$RUNS"
-  { uname -a; cat /etc/anvil-image.json 2>/dev/null || true; nproc; free -h; rustc -V; cargo -V; python3 -V; } > $J/env.txt 2>&1
+  { uname -a; nproc; free -h; rustc -V; cargo -V; python3 -V; } > $J/env.txt 2>&1
   cat $J/env.txt
 
   echo "=== valkey-server and pyarrow ==="

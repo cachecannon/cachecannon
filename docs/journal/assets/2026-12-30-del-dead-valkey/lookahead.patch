@@ -1,0 +1,100 @@
+--- a/del-sim-derived.rs
++++ b/del-sim-derived.rs
+@@ -448,6 +448,8 @@
+     del_retouched: u64,     // removed by DEL (2 or 3) and touched again later
+     del_sess_retouched: u64,
+     del_mut_retouched_same: u64, // mutation removals next touched by the same session
++    sent_sess: u64,         // DELs sent at session end, present or not
++    sent_div: u64,          // DELs sent at a divergence, present or not
+     del_oracle: u64,        // oracle removals of resident chunks
+     mut_events: u64,        // mutation requests with a previous step
+     mut_no_prev: u64,       // mutation requests whose step-1 request is absent or later
+@@ -500,7 +502,23 @@
+         }};
+     }
+ 
++    // LOOK requests are entered at once: the current one and LOOK-1 held until due.
++    let look: usize = env::var("LOOK").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
++    let mut entered = 0usize;
++    let mut last_entered: HashMap<(u32, u32), u32> = HashMap::new();
+     for (i, r) in tr.reqs.iter().enumerate() {
++        while entered < tr.reqs.len() && entered < i + look {
++            let q = &tr.reqs[entered];
++            for p in q.c0..q.c1 {
++                let k = tr.chunks[p as usize];
++                if tr.first_by_sess[p as usize] {
++                    refs[k as usize] += 1;
++                    sess_chunks[q.sess as usize].push(k);
++                }
++                last_entered.insert((q.sess, k), entered as u32);
++            }
++            entered += 1;
++        }
+         // SPEEDUP compresses trace time into wall time; Valkey's LRU clock stays 1 s of wall time.
+         let now_s = (r.t_ms / speedup() / 1000) as u32;
+         let ids = &tr.chunks[r.c0 as usize..r.c1 as usize];
+@@ -543,7 +561,9 @@
+                 let shared = pids.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count();
+                 if shared < pids.len() {
+                     for &k in &pids[shared..] {
+-                        if refs[k as usize] == 1 || cfg.break_refs {
++                        // keep a chunk that a request entered after the previous one also touches
++                        if refs[k as usize] == 1 && last_entered[&(r.sess, k)] <= j {
++                            o.sent_div += 1;
+                             del!(k, del_mut);
+                         }
+                     }
+@@ -554,10 +574,6 @@
+         for (q, &k) in ids.iter().enumerate() {
+             let p = r.c0 as usize + q;
+             let ki = k as usize;
+-            if tr.first_by_sess[p] {
+-                refs[ki] += 1;
+-                sess_chunks[r.sess as usize].push(k);
+-            }
+             last_pos[ki] = p as u32;
+             let last_touch = tr.next_use[p] == NONE;
+             if cfg.arm == Arm::Oracle && last_touch {
+@@ -595,6 +611,7 @@
+             for &k in &chunks {
+                 refs[k as usize] -= 1;
+                 if do_del && (refs[k as usize] == 0 || cfg.break_refs) {
++                    o.sent_sess += 1;
+                     del!(k, del_sess);
+                 }
+             }
+@@ -685,6 +702,34 @@
+             let muts = (0..tr.reqs.len()).filter(|&i| tr.reqs[i].tr == TR_MUTATION && tr.prev_step[i] != NONE).count();
+             println!("# mutation with step-1 request: {muts}; of which step-1 == previous in trace order: {same}");
+         }
++        "caps" => {
++            // caps <spec>: arms 1, 2 and 5-derived at each capacity in CAPS, sampled model, SEEDS seeds
++            let (_, path, end, _) = parse_spec(&args[2]);
++            let tr = load(&path, end);
++            let seeds: u64 = env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
++            for cap in env::var("CAPS").unwrap().split(',').map(|x| x.parse::<usize>().unwrap()) {
++                let mut base = 0.0;
++                for arm in [Arm::Lru, Arm::SessEnd, Arm::Derived] {
++                    let mut outs: Vec<Out> = Vec::new();
++                    for lo in (0..seeds).step_by(4) {
++                        std::thread::scope(|sc| {
++                            let tr = &tr;
++                            let hs: Vec<_> = (lo..seeds.min(lo + 4))
++                                .map(|seed| sc.spawn(move || run(tr, Cfg { arm, model: Model::Sampled, cap, seed, skip_near_end: false, break_refs: false, dead_only: false })))
++                                .collect();
++                            outs.extend(hs.into_iter().map(|h| h.join().unwrap()));
++                        });
++                    }
++                    let av = |g: fn(&Out) -> u64| outs.iter().map(|o| g(o) as f64).sum::<f64>() / seeds as f64;
++                    let hit = 100.0 * av(|o| o.hits) / tr.chunks.len() as f64;
++                    if arm == Arm::Lru { base = hit; }
++                    println!(
++                        "cap {cap} {arm:?} hit {hit:.3} gain {:+.3} sent sess {:.0} div {:.0} removed {:.0}",
++                        hit - base, av(|o| o.sent_sess), av(|o| o.sent_div), av(|o| o.del_sess + o.del_mut)
++                    );
++                }
++            }
++        }
+         "matrix" => {
+             let out_path = &args[2];
+             let seeds: u64 = env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);

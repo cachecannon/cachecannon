@@ -6,9 +6,11 @@
   keys, `del_dead = "session-end+divergence"` gains +8.955 pp of lookup chunk
   hit ratio over `off` (4 runs per arm, SE 0.344 pp). The model predicted
   +10.652 ± 2 pp at 508 chunks, by hash bucket, at `speedup` 100.
-  `session-end` alone gains +1.977 pp (SE 0.378). Post hoc, the model at the
-  measured capacity predicts +10.163 pp, 1.21 pp more than was measured, and
-  the cause of that shortfall is not identified.
+  `session-end` alone gains +1.977 pp (SE 0.378). The margin is thin: the gain
+  is 0.303 pp inside the ±2 pp limit, less than its SE. Post hoc, the model at
+  the measured capacity predicts +10.163 pp, 1.21 pp more than was measured;
+  that is inside the A-vs-A difference (1.328 pp), so a shortfall is suggested
+  but not established.
 
 This entry measures on a server the one cell that
 [2026-12-29-session-end-del.md](2026-12-29-session-end-del.md) found worth
@@ -20,7 +22,10 @@ measuring. That entry used an offline model only. The option measured is
 The cell is one week of 80 long, opt-in coding-agent sessions. The median
 session has 45.5 requests, and no session has fewer than 4. This is not a
 production mix, and the result says nothing about traces dominated by one- and
-two-request sessions.
+two-request sessions. In the offline model at `speedup` 1, no single session
+carries the gain of the rule that uses the trace's mutation marks
+([2026-12-30-session-skew.md](2026-12-30-session-skew.md)); that was not
+checked for the rule and speedup measured here.
 
 ## Question and prediction
 
@@ -81,7 +86,9 @@ below is post hoc.
     `RESULT` lines (`results/trial.jsonl` holds the trial's);
   - `weighted.py` computes the request-weighted key count, and its output is
     `results/weighted.txt`;
-  - `summ.py` summarises the model CSVs in `results/model-*.csv`.
+  - `summ.py` summarises the model CSVs in `results/model-*.csv`;
+  - `lookahead.patch` adds lookahead to `del-sim-derived.rs`, and its output is
+    `results/lookahead.txt`.
 
 ## Results
 
@@ -90,7 +97,7 @@ below is post hoc.
 Every run exited 0 and recorded 6,859 of 6,859 requests and 2,626,818 chunks.
 In every run `requests_failed`, `errors`, `timeouts`, `requests_dropped`,
 `requests_send_failed`, `conns_failed` and `routed_queue_dropped` are 0,
-`del_errors` and `dels_skipped` are 0, schedule lag p99 is at most 0.98 ms,
+`del_errors` and `dels_skipped` are 0, schedule lag p99 is at most 0.99 ms,
 and the maximum lag is at most 3.07 ms. ringline's pool and ring counters were
 not captured.
 
@@ -153,8 +160,9 @@ prediction table exactly.
 - At 516 chunks, by bucket, arm 3's absolute hit ratio is 69.736% and arm 2's
   is 61.974%. The model's mean residency per request is 454 chunks for arm 2
   and 413 for arm 3, against 439 and 403 measured.
-- The model's DELs, unbounded, by bucket: arm 2 sends 60,397. Arm 3 sends
-  28,877 at session end and 33,228 at a divergence.
+- The model, without lookahead, sends 60,397 DELs at session end in arms 2 and
+  3, and 33,228 more at a divergence in arm 3. At 508 chunks arm 3 removes
+  54,087 chunks (26,206 at session end, 27,881 at a divergence).
 - With no capacity limit the model gives 98.065%, 97.701% and 97.636% for
   arms 1, 2 and 3.
 
@@ -165,28 +173,34 @@ prediction table exactly.
   516). So arm 1's measured 60.034% against the prediction's 57.405% is mostly
   the capacity difference. At 516 the measured value is 0.46 pp above the
   model.
-- **The shortfall in arm 3's gain.** It is 1.208 pp below the model at 516
-  chunks, about 3.4 times the measured gain's SE. Arm 3 itself is 0.75 pp below
-  the model (68.989% against 69.736%), while arm 1 is above it. I don't know
-  the cause. Two mechanisms the model lacks were considered:
-  - Mid-request eviction leaves holes, and arm 1 has the most of them
-    (`get_nil` 1,240 against 483). That should lower arm 1 and raise the
-    measured gain, which is the wrong direction.
+- **A possible shortfall in arm 3's gain.** It is 1.208 pp below the model at
+  516 chunks. That is 3.4 times the combined SE of 0.356 pp, with about 4
+  degrees of freedom, but it is inside the A-vs-A difference of 1.328 pp. At
+  520 chunks it is 1.084 pp. At 516, 0.75 pp of it is arm 3 below the model
+  (68.989% against 69.736%) and 0.46 pp is arm 1 above it. The split depends on
+  the capacity assumed, because each arm's hit ratio moves with it. If the
+  shortfall is real, I don't know the cause:
+  - Mid-request eviction leaves holes, which the model lacks, and arm 1 has the
+    most of them (`get_nil` 1,240 against 483). That should lower arm 1 and
+    raise the measured gain, which is the wrong direction.
   - Requests overlap in an open-loop replay, which the model's zero-duration
-    requests cannot show. That this lowers the gain is not tested.
-- **Lookahead.** The measured DEL counts match a model in which each worker
-  holds its next request before it is due. That held request already counts as
-  a live session and protects shared chunks from the previous session's DEL.
-  The figures for that model come from the review of the plan, which used a
-  patched simulator not committed here:
-  - expected `kv_dels_divergence` about 33,222 (measured 33,221);
-  - session-end DELs sent about 56,800 (measured 56,734);
-  - removed in arm 3 about 50,900 (measured 50,856–51,120);
-  - unbounded arm 2 about 97.84% (measured 97.840%) and arm 3 about 97.77%
-    (measured 97.768%), against 97.701% and 97.636% without lookahead.
-
-  The same review put lookahead's effect on the bounded gain at about +0.1 pp,
-  which does not account for the 1.2 pp shortfall.
+    requests cannot show. Only 21–23 of 6,859 requests per bounded run arrived
+    while another was in flight (from the per-request CSVs), so this is
+    unlikely to account for it.
+  - The measured gain lies between the model's uniform (+7.794 pp) and
+    by-bucket (+10.163 pp) values at 516 chunks. How closely the model
+    reproduces Valkey's key sampling is therefore another candidate, not
+    tested.
+- **Lookahead.** `kv_replay` claims a request before it is due, and the claimed
+  request already protects its session's chunks from another session's DEL.
+  `lookahead.patch` enters requests in the model early. With three entered at
+  once (`LOOK=3`: the current one and two held, which fits the 2 worker
+  threads), the model without a capacity limit reproduces the control's
+  counters exactly: 56,734 session-end and 33,221 divergence DELs sent, 58,625
+  chunks removed in arm 3, and 97.840% and 97.768% of chunks hit. At 516 chunks
+  it raises arm 3's modelled gain by 0.10 pp, to +10.265 pp, so it does not
+  explain a shortfall. This run came after the measurement. The review of the
+  plan had given approximate figures from a similar simulator before it.
 - **The no-`maxmemory` control passes.** Arm 1 equals the unbounded in-order
   bound, 2,575,982 chunks, with no open-loop loss. Arms 2 and 3 only lose.
 - **The generator did not limit the result.** Load is about 1 request/s, 0
@@ -197,30 +211,36 @@ prediction table exactly.
 ## Conclusion
 
 - The prediction is not refuted. Arm 3's gain, +8.955 pp, is over 1 pp and
-  within 2 pp of +10.652 (it differs by −1.697 pp).
+  within 2 pp of +10.652 (it differs by −1.697 pp). The margin is thin: the
+  gain is 0.303 pp inside the ±2 pp limit, less than its SE of 0.344 pp, so
+  these runs do not exclude a true difference above 2 pp.
 - The gain is far above the run-to-run spread of arm 1 (sd 0.666 pp, A-vs-A
   1.328 pp).
 - Session-end DEL alone gains +1.977 pp, close to the model's +2.401 pp at
   516 chunks.
-- The model overstates the divergence arm's gain by about 1.2 pp at the
-  measured capacity, for a reason not found.
+- At the measured capacity the model's gain for arm 3 is 1.2 pp higher than the
+  measured one. That is inside the A-vs-A difference (1.328 pp) and 3.4 times
+  the combined SE, so it suggests a shortfall but does not establish one.
 
 ## Reopen when
 
-- To explain the 1.2 pp shortfall: give the simulator request durations, or a
-  hole after a nil GET, and compare it with these runs at 516 chunks.
+- To settle whether the model overstates the gain: more arm 1 and arm 3 runs, to
+  narrow the SE, or a closer model of Valkey's key sampling.
 - To generalise: measure a trace whose sessions are short, at a capacity near
   its knee.
 
 ## Reproduce
 
 The replays ran in a Debian 13 VM, one VM job per pair of runs, with
-`payload.sh` as the payload. The job spec prepends two lines to it: `CALIBRATE=0`
-and `RUNS="<label>:<arm>:<maxmemory bytes>:7200 <label>:<arm>:..."`. The
-analysis heredoc in `payload.sh` is replaced with `analyze.py`. The per-run CSVs
-(`<label>-requests.csv`, `<label>.samples.csv`) are in each job's `runs.tgz`
-and are not committed. `weighted.py` reads them, and its output is
-`results/weighted.txt`.
+`payload.sh` as the payload. The job spec prepends two lines to it:
+`CALIBRATE=1` and `RUNS="<label>:<arm>:<maxmemory bytes>:7200
+<label>:<arm>:..."`. With `CALIBRATE=1` each job repeats the calibration on a
+separate Valkey before its replays; the bounded runs use the fixed `maxmemory`
+in `RUNS`. The analysis heredoc in `payload.sh` is replaced with `analyze.py`.
+The committed `payload.sh` leaves out one command that logged the VM image's
+build file. The per-run CSVs (`<label>-requests.csv`, `<label>.samples.csv`)
+are in each job's `runs.tgz` and are not committed. `weighted.py` reads them,
+and its output is `results/weighted.txt`.
 
 The model and the tables, with `C` the absolute path of a cachecannon checkout
 at this entry's commit:
@@ -255,6 +275,16 @@ python3 -I $A/summ.py d-b1.csv s-b1.csv d-b0.csv s-b0.csv
 cmp d-b1.csv $A/results/model-derived-bucket.csv && cmp d-b0.csv $A/results/model-derived-uniform.csv
 cmp s-b1.csv $A/results/model-sessend-bucket.csv && cmp s-b0.csv $A/results/model-sessend-uniform.csv
 python3 -I $A/arms.py $A/results/results.jsonl
+cp $C/docs/journal/assets/2026-12-21-kv-trace-sessions/del-sim-derived.rs $J/look.rs
+patch $J/look.rs $A/lookahead.patch
+rustc -O --edition 2021 -o $J/look $J/look.rs
+export BUCKET_SAMPLES=1 SPEEDUP=100
+for l in 1 3; do
+  echo "LOOK $l"
+  LOOK=$l CAPS=516 SEEDS=20 $J/look caps $E
+  LOOK=$l CAPS=50836 SEEDS=1 $J/look caps $E   # no eviction, so one seed is enough
+done > lookahead.txt
+cmp lookahead.txt $A/results/lookahead.txt
 ```
 
 `arms.py`, `summ.py` and `weighted.py` use only the Python 3 standard library.
@@ -270,3 +300,6 @@ SHA-256 of `results/`:
 | `model-derived-uniform.csv` | `9c1a2886cf1e9ad7bd5e22171d291ba083d5ade1808d8c1264dbd11389e49522` |
 | `model-sessend-bucket.csv` | `6cabc2e3f053260d3d0c45ab18306d742caca6b9e6846dec155e831820d4969d` |
 | `model-sessend-uniform.csv` | `9cf5e28a06d516ada59fbc5b54581baced45d088373aad427381064e58a09f94` |
+| `trial.jsonl` | `d476cbe7a8cf646f2536f5a9f76ded774aeb825768b5a5d008fbc64cb3e9e815` |
+| `weighted.txt` | `2e727d3213f1d2505f8c664fc2803e594e8b102b06ee0d250239031829746fb4` |
+| `lookahead.txt` | `3aabda9d166c4afe8b4a5f05680a4dbc7d9a5dd1f2928b75be99e1d1c3f34b21` |
