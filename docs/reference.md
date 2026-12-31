@@ -585,10 +585,11 @@ overlap; the run logs a warning when the footer says `session-sequential` and
   at the later of that and the time a slot freed. A later request is due its
   gap, its timestamp minus the previous request's, divided by `speedup`,
   after the previous request of its session finished. A request with no
-  `session_id` is a session of its own, keyed on its `req_id`, so it is due
-  at its timestamp divided by `speedup`, as under `release = "timestamp"`;
-  requests with no `session_id` that share a `req_id` are one session and
-  run one after the other.
+  `session_id` is a session of its own, keyed on its `req_id`; without
+  `max_sessions`, and with no `req_id` repeated, it is due at its timestamp
+  divided by `speedup`, as under `release = "timestamp"`. Requests with no
+  `session_id` that share a `req_id` are one session and run one after the
+  other.
 - **Finished** is where the replay counts a request finished or failed: its
   SETs answered, wherever they were sent (inline, on a store connection with
   `store_connections`, or as tasks with `client = "vllm"`), or at once when
@@ -601,9 +602,9 @@ overlap; the run logs a warning when the footer says `session-sequential` and
   session's requests follow each other by their gaps plus the store's own
   latency, with no time for the model to generate the response. Sessions
   then run faster than they would against an engine, so fewer of them are
-  live at once, and each holds its chunks for less of the run: the working set the
-  store sees at once is smaller than against an engine, and a bounded store
-  scores better than it would. With `decode_tokens_per_sec`, a request's
+  live at once, and each holds its chunks for less of the run: the working
+  set the store sees at once is smaller than against an engine, and a
+  bounded store scores better than it would. With `decode_tokens_per_sec`, a request's
   decode is its `output_tokens` at that rate, in trace time, run from the end
   of its load and divided by `speedup`, and the gap starts at the later of
   the decode's end and the request's finish. Prefill compute is not modelled
@@ -642,8 +643,9 @@ overlap; the run logs a warning when the footer says `session-sequential` and
   is behind (`kv_trace_read_waits`). Requests read and not yet due are held in
   memory, beyond the 16,384 of the read-ahead: every request of a session
   behind its trace time and, with `max_sessions`, every request of every
-  waiting session read so far, up to the whole trace. A pass over the whole trace at load
-  counts each session's requests, so a session's last request is known.
+  waiting session read so far, up to the whole trace. A pass over the whole
+  trace at load counts each session's requests, so a session's last request
+  is known.
 - **`idle_ttl`** applies unchanged: the server TTL is `idle_ttl / speedup`,
   and gaps are scaled by the same `speedup`.
 - **`del_dead`** applies. Its tracker enters requests as they are released,
@@ -656,9 +658,9 @@ overlap; the run logs a warning when the footer says `session-sequential` and
   `--subagent-sessions own` (the default) gives a sub-agent its own session,
   and on week 2026-06-28, the one week checked, no request starts before an
   earlier one of its session ends, so this release keeps the recorded order;
-  use `own`. Under `root`, a parent and its
-  sub-agents share a session id and are serialized together: a sub-agent
-  request that overlapped its parent in the recording waits for it.
+  use `own`. Under `root`, a parent and its sub-agents share a session id and
+  are serialized together: a sub-agent request that overlapped its parent in
+  the recording waits for it.
 
 #### KV replay results
 

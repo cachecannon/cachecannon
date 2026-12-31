@@ -103,19 +103,20 @@ previous request of its session finished. `docs/reference.md`,
    requests in a heap by due time. A worker's dispatcher takes the earliest
    due one when a connection of its is idle and otherwise sleeps until it is
    due (at most `IDLE_SLEEP_MAX`, 50 ms), so the schedule's timer cost is what
-   it was. A finish on a worker wakes that worker's dispatcher if it releases
-   a request due before the dispatcher's planned wakeup; no timer is armed per
-   session or per request.
+   it was. A finish on a worker wakes that worker's dispatcher, and ends its
+   sleep, if it releases a request due before the dispatcher's planned
+   wakeup; no timer is armed per session or per request.
 10. **`speedup = 0` is refused** with this release: a gap divided by 0 has no
     length. A request without a `session_id` is a session of its own, keyed
     on its `req_id`, so a trace without sessions replays as open loop, with a
-    warning. Requests without a `session_id` that share a `req_id` share that
-    session and run one after the other (see "Defects found in review").
+    warning, when `max_sessions` is not set and no `req_id` repeats.
+    Requests without a `session_id` that share a `req_id` share that session
+    and run one after the other (see "Defects found in review").
 11. **Reading.** Every due time is at least the request's own timestamp
     divided by `speedup`, by induction over a session's requests. The gate
     therefore reads the trace only up to one request past the present in
     trace time, and a dispatcher with nothing due sleeps no later than that
-    last request's trace time, even when it is held. A request is then found
+    last request's trace time, even when it is held. A request is then read
     late only when no worker has an idle connection or the reader thread is
     behind. Requests read and not yet due are held, beyond the 16,384 of the
     reader's read-ahead: every request of a session behind its trace time,
@@ -125,7 +126,8 @@ previous request of its session finished. `docs/reference.md`,
 
 `release = "timestamp"`, the default, takes none of the new paths: the gate is
 `None`, `session_over` returns at once, and the dispatcher's wait was moved
-into `dispatch_wait` unchanged. For the test results, and the comparison with
+into `dispatch_wait` unchanged apart from the `released` check, which only
+`wake_if_before` sets and only while a session-sequential wakeup is planned. For the test results, and the comparison with
 the base commit, see "Test runs" below.
 
 ## Tests
@@ -159,10 +161,11 @@ started 179 ms late, against a 50 ms bound),
 `kv_replay_read_error_after_the_start_fails_the_run_after_the_rows_before_it`
 and `kv_replay_streams_a_trace_longer_than_the_read_ahead` (both "ran to
 duration", 31-35 s against the 30 s bound). Each failed again alone at a load
-average of 140-160. Each passed alone on the base commit 1e0ab04 at a load
-average of 110-117, and then on f6f7d65 at 114-117. The timestamp path is
-unchanged by this round, which adds one comment in `src/kvreplay.rs`. So these
-failures follow host load, not the change.
+average of 115-161, which overlaps the 110-117 at which each then passed
+alone, on the base commit 1e0ab04 and on f6f7d65 (114-117): the passing and
+failing loads are close, so load alone does not separate them. All three pass
+in CI on ubuntu and macos. The timestamp path is unchanged by this round,
+which adds one comment in `src/kvreplay.rs`.
 
 ## Replay against Valkey
 
@@ -207,7 +210,7 @@ and are not a measurement of the release's lag.
 
 ## Defects found in review
 
-Both were found in review at c4d28d8 and fixed in 73af4ab.
+The first two were found in review at c4d28d8 and fixed in 73af4ab.
 
 **Late reads.** `SessionGate::take` stops reading at the first request whose
 trace time is after now, and returned only the earliest released due time as
@@ -227,7 +230,7 @@ build, at a host load average of 110-145:
 |---|---|
 | without the fix, `session-sequential` | 36.8, 23.0, 27.0 ms |
 | with the fix, `session-sequential` | 3.0, 15.4, 2.7 ms |
-| `timestamp`, same runs | 1.1 to 21 ms |
+| `timestamp`, same runs | 1.1 to 25.3 ms |
 
 The `timestamp` arm, which the fix does not touch, ranged as widely as the
 fixed arm, so what remains is the host's noise rather than the gate's.
@@ -243,6 +246,33 @@ key, `Single` included, so such requests run one after the other.
 `requests_sharing_a_req_id_run_one_after_the_other` (unit) and
 `kv_replay_session_sequential_requests_sharing_a_req_id_all_finish`
 (integration, 2 of 3 rows without the fix) pin it.
+
+**A release did not end the dispatcher's sleep** (found in the second
+review, at 6f040b0). `wake_if_before` woke the dispatcher, but
+`dispatch_wait`'s poll returned only for a handed-back request, or for a
+waiting connection when it needed one; a release set neither, so the poll
+stored the waker again and slept until its old timer ended, up to
+`IDLE_SLEEP_MAX` (50 ms). The release then started up to 50 ms late, which
+`kv_schedule_lag` reported. `KvDispatcher::released` is now set by
+`wake_if_before` when it wakes the dispatcher and ends the sleep; it is
+cleared when a sleep starts and ends, so it cannot end a later one, and is
+set only while a session-sequential wakeup is planned (`wake_at`), so
+`release = "timestamp"` is untouched. Measured with a reproduction outside
+the suite, one session of 30 requests 5 ms apart on 4 connections, debug
+build, three runs per arm at a one-minute load average of 28-30:
+
+| | median lag | max lag | requests at 28 ms or later |
+|---|---|---|---|
+| without the fix, `session-sequential` | 0.8, 3.3, 39.0 ms | 51.3, 45.9, 52.4 ms | 8, 12, 20 |
+| with the fix, `session-sequential` | 0.5, 0.6, 1.0 ms | 2.5, 3.4, 4.2 ms | 0, 0, 0 |
+| `timestamp`, without / with | 1.5, 2.2, 2.8 / 1.3, 0.9, 1.0 ms | 17.8, 10.5, 19.4 / 14.1, 10.5, 3.4 ms | |
+
+`a_sooner_release_ends_the_dispatchers_sleep` (unit, `src/kvreplay.rs`)
+polls `dispatch_wait` on a timer that never ends and fails without the check
+("a sooner release ends the sleep"). The same review found that
+`SessionGate::take` returning `next_due()` instead of `wake_at`, which would
+undo the late-reads fix, passed every unit test;
+`take_waits_until_wake_at` now fails under it.
 
 ## Open
 

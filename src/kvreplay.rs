@@ -1357,14 +1357,20 @@ struct KvDispatcher {
     /// will wake, while it has a connection waiting. A request released
     /// sooner on this worker wakes it.
     wake_at: Cell<Option<Instant>>,
+    /// Set by [`wake_if_before`](Self::wake_if_before) when it wakes the
+    /// sleeping dispatcher, so that its sleep ends rather than resumes;
+    /// cleared when a sleep starts and ends.
+    released: Cell<bool>,
 }
 
 impl KvDispatcher {
-    /// Wake the sleeping dispatcher if it would wake after `due`.
+    /// Wake the sleeping dispatcher if it would wake after `due`, ending its
+    /// sleep so that it asks the gate again.
     fn wake_if_before(&self, due: Instant) {
         if self.wake_at.get().is_some_and(|at| due < at)
             && let Some(w) = self.idle.borrow_mut().take()
         {
+            self.released.set(true);
             w.wake();
         }
     }
@@ -2031,11 +2037,22 @@ async fn run_dispatcher(dispatch: Rc<KvDispatcher>, kv: Arc<KvReplay>, shared: A
 }
 
 /// The dispatcher's sleep: for `nap`, until a hand-back with a connection
-/// waiting, until a connection asks when `needs_slot`, or until woken through
-/// `idle`.
+/// waiting, until a connection asks when `needs_slot`, or until a release
+/// due sooner ([`KvDispatcher::wake_if_before`]). Other wakeups through
+/// `idle` resume the sleep.
 async fn dispatch_wait(dispatch: &KvDispatcher, needs_slot: bool, nap: Duration) {
+    dispatch_wait_on(dispatch, needs_slot, ringline::sleep(nap)).await;
+}
+
+/// [`dispatch_wait`] on `timer`.
+async fn dispatch_wait_on(
+    dispatch: &KvDispatcher,
+    needs_slot: bool,
+    timer: impl Future<Output = ()>,
+) {
     dispatch.wants_slot.set(needs_slot);
-    let mut timer = std::pin::pin!(ringline::sleep(nap));
+    dispatch.released.set(false);
+    let mut timer = std::pin::pin!(timer);
     std::future::poll_fn(|cx| {
         if !dispatch.returned.borrow().is_empty() && !dispatch.waiting.borrow().is_empty() {
             return Poll::Ready(());
@@ -2043,11 +2060,15 @@ async fn dispatch_wait(dispatch: &KvDispatcher, needs_slot: bool, nap: Duration)
         if needs_slot && !dispatch.waiting.borrow().is_empty() {
             return Poll::Ready(());
         }
+        if dispatch.released.take() {
+            return Poll::Ready(());
+        }
         *dispatch.idle.borrow_mut() = Some(cx.waker().clone());
         timer.as_mut().poll(cx)
     })
     .await;
     dispatch.wants_slot.set(false);
+    dispatch.released.set(false);
     dispatch.idle.borrow_mut().take();
 }
 
@@ -3399,6 +3420,38 @@ impl KvReplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A release due before the sleeping dispatcher would wake ends its
+    /// sleep, so it asks the gate again before its timer ends; the flag
+    /// that does so does not end a later sleep, and a release due after the
+    /// wakeup, or one with no wakeup set, does not wake it.
+    #[test]
+    fn a_sooner_release_ends_the_dispatchers_sleep() {
+        let dispatch = KvDispatcher::default();
+        let poll = |f: std::pin::Pin<&mut dyn Future<Output = ()>>| {
+            f.poll(&mut Context::from_waker(Waker::noop())).is_ready()
+        };
+        let now = Instant::now();
+        let at = now + Duration::from_secs(60);
+
+        // A timer that never ends, so only a wakeup can end the sleep.
+        dispatch.wake_at.set(Some(at));
+        let mut wait = std::pin::pin!(dispatch_wait_on(&dispatch, false, std::future::pending()));
+        assert!(!poll(wait.as_mut()), "asleep");
+        dispatch.wake_if_before(at + Duration::from_secs(1));
+        assert!(!poll(wait.as_mut()), "a later release does not wake it");
+        dispatch.wake_if_before(now);
+        assert!(poll(wait.as_mut()), "a sooner release ends the sleep");
+
+        let mut wait = std::pin::pin!(dispatch_wait_on(&dispatch, false, std::future::pending()));
+        assert!(!poll(wait.as_mut()), "the next sleep is not ended early");
+
+        dispatch.wake_at.set(None);
+        let mut wait = std::pin::pin!(dispatch_wait_on(&dispatch, false, std::future::pending()));
+        assert!(!poll(wait.as_mut()), "asleep");
+        dispatch.wake_if_before(now);
+        assert!(!poll(wait.as_mut()), "no wakeup set: not woken");
+    }
 
     /// The send pool holds `max_key_len() + REQUEST_FRAMING` bytes per object
     /// for the lookup pipeline (`SendLoad::kv_replay`); the EXPIRE pipeline,

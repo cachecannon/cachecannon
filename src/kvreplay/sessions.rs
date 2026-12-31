@@ -28,7 +28,7 @@
 //! `speedup`, so the gate reads the trace up to one request past the present
 //! in trace time. A dispatcher with nothing due sleeps no later than the
 //! trace time of that last request read, even when it is held, so the
-//! requests behind it are read when they come due; a request is found late
+//! requests behind it are read when they come due; a request is read late
 //! only when no worker has an idle connection or the reader thread is behind.
 //! Requests read and not yet released are held here, beyond the reader's
 //! read-ahead: up to the whole trace when sessions run behind trace time.
@@ -204,8 +204,9 @@ impl SessionGate {
         if sessions == 0 {
             tracing::warn!(
                 "kv_replay release = \"session-sequential\": no request of the trace has a \
-                 session_id, so each is a session of its own and every request is released at \
-                 its timestamp divided by speedup, as with release = \"timestamp\""
+                 session_id, so requests are sessions of their own, keyed on req_id; without \
+                 max_sessions, and with no req_id repeated, each is released at its timestamp \
+                 divided by speedup, as with release = \"timestamp\""
             );
         }
         tracing::info!(
@@ -248,13 +249,25 @@ impl SessionGate {
     /// Take the earliest released request if it is due by `now`. Reads the
     /// trace up to `now` first.
     pub(super) fn take(&self, kv: &KvReplay, start: Instant, now: Instant) -> Take {
+        self.take_from(&kv.requests, start, now, |req| kv.enter_claim(req))
+    }
+
+    /// [`take`](Self::take), reading from `requests` and entering a request
+    /// taken in `del_dead`'s tracker with `enter`.
+    fn take_from(
+        &self,
+        requests: &crossbeam_channel::Receiver<Request>,
+        start: Instant,
+        now: Instant,
+        enter: impl FnOnce(&Request) -> Divergence,
+    ) -> Take {
         let mut st = self.state.lock().unwrap();
-        let reader_behind = self.read_until(&mut st, start, now, &kv.requests);
+        let reader_behind = self.read_until(&mut st, start, now, requests);
         if st.next_due().is_some_and(|d| d <= now) {
             let Reverse(r) = st.ready.pop().expect("peeked");
             // Entered in `del_dead`'s tracker in release order, under the
             // gate's lock; within a session that is trace order.
-            let diverge: Divergence = kv.enter_claim(&r.req);
+            let diverge = enter(&r.req);
             return Take::Job(KvJob::new(r.req, Some(r.due), diverge));
         }
         Take::Wait {
@@ -588,6 +601,35 @@ mod tests {
         let at = start + Duration::from_millis(50);
         g.read_until(&mut st, start, at, &rx);
         assert_eq!(st.next_due(), Some(start + Duration::from_millis(60)));
+    }
+
+    /// `take` returns the wakeup `wake_at` computes: with nothing released
+    /// and the last request read held, the trace due time of that request,
+    /// not "no wakeup".
+    #[test]
+    fn take_waits_until_wake_at() {
+        let g = gate(None, None, &[(1, 2), (2, 1)]);
+        let start = Instant::now();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(req(1, 1, 0)).unwrap();
+        tx.send(req(2, 1, 100)).unwrap();
+        tx.send(req(3, 2, 120)).unwrap();
+        let take = |now| g.take_from(&rx, start, now, |_| Divergence::default());
+        assert!(matches!(take(start), Take::Job(_)), "the first is due");
+        // The second is held behind the first, which is not over; nothing
+        // is released.
+        let Take::Wait {
+            next,
+            reader_behind,
+        } = take(start)
+        else {
+            panic!("nothing is due");
+        };
+        assert!(!reader_behind);
+        let st = g.state.lock().unwrap();
+        assert_eq!(st.next_due(), None);
+        assert_eq!(next, SessionGate::wake_at(&st, start));
+        assert_eq!(next, Some(start + Duration::from_millis(50)));
     }
 
     /// A reader that is behind, or exhausted, leaves no `read_to` in the past

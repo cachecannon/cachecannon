@@ -443,11 +443,12 @@ sessions that have touched it. A request is entered as it is claimed, under
 one lock with taking it from the trace reader, so with `release =
 "timestamp"` the tracker follows trace order whatever the connection count or
 the server's timing, and a run deletes the same candidates every time. With
-`release = "session-sequential"` a request is entered as it is released, which
-within a session is trace order and across sessions depends on the server's
-timing, so the candidates can differ between runs. The chunks of each group of DELs (a
-session's end, or one divergence) are decided once, just before the group's
-first `DEL` is sent, against the tracker at that moment.
+`release = "session-sequential"` a request is entered as it is released,
+which within a session is trace order and across sessions depends on the
+server's timing, so the candidates can differ between runs. The chunks of
+each group of DELs (a session's end, or one divergence) are decided once,
+just before the group's first `DEL` is sent, against the tracker at that
+moment.
 
 **On the server.**
 
