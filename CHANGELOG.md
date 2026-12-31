@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `[workload.kv_replay] release = "session-sequential"` replays a trace whose timestamps assume zero
+  serving latency, such as `cachesim convert -f lmcache-agentic` writes: a session's first request
+  is due at its timestamp divided by `speedup`, and each later one its gap (its timestamp minus the
+  previous request's) divided by `speedup` after the previous request of its session finished, its
+  SETs answered or its request failed, so a session's requests do not overlap (with `client =
+  "vllm"`, the SETs of a request that failed at an earlier SET can). `max_sessions` caps the
+  sessions running at once, admitted in trace order, and `decode_tokens_per_sec` adds each request's
+  `output_tokens` as decode time from the end of its load; unset, the release is gaps only.
+  `kv_schedule_lag` is measured from that due time. A request without a `session_id` is a session of
+  its own, keyed on its `req_id`; such requests sharing a `req_id` run one after the other. Requests
+  read and not yet due are held in memory, beyond the 16,384-request read-ahead, up to the whole
+  trace when sessions run behind trace time. Config load refuses `speedup = 0` with it, and
+  `max_sessions` or `decode_tokens_per_sec` without it. `idle_ttl` and `del_dead` apply; with
+  `del_dead`, requests enter its tracker as they are released. A trace whose footer says
+  `kvtrace.converter.timing = session-sequential`, replayed with `release = "timestamp"` (the
+  default), logs a warning. The JSON config line gains `release`, and `max_sessions` and
+  `decode_tokens_per_sec` when set, and the results' `timing` reads `"session-sequential"`.
+  `"timestamp"` sends the same requests at the same times as before. (#340)
 - `[workload.kv_replay] del_dead` deletes chunks no live session needs. `"session-end"`: once a
   session's last request in the trace has been claimed and its requests' SETs are answered, the
   replay sends `DEL` for every object of the chunks the session touched that no live session has

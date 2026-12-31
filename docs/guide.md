@@ -259,7 +259,10 @@ does not store a partial chunk.
 
 Rows are in timestamp order; kvtrace's writer and reader both enforce it. A
 reader thread streams the file during the run, at most 16,384 requests ahead
-of the replay, so memory does not grow with trace length. At startup the
+of the replay, so memory does not grow with trace length, except with
+`release = "session-sequential"`: there requests read and not yet due are held
+too, up to the whole trace when sessions run behind their trace time
+(`docs/reference.md`, "Reading"). At startup the
 replay reads the first request and the most chunks in any request (the
 footer's `kvtrace.max_chunks`, or a pass over the `chunks` column for a file
 without it), which sizes the send pool, and the reader thread starts filling
@@ -437,11 +440,15 @@ changes a chunk plus 35 of the 50 `switch` requests
 
 **The order.** One tracker, shared by every worker, counts per chunk the live
 sessions that have touched it. A request is entered as it is claimed, under
-one lock with taking it from the trace reader, so the tracker follows trace
-order whatever the connection count or the server's timing, and a run
-deletes the same candidates every time. The chunks of each group of DELs (a
-session's end, or one divergence) are decided once, just before the group's
-first `DEL` is sent, against the tracker at that moment.
+one lock with taking it from the trace reader, so with `release =
+"timestamp"` the tracker follows trace order whatever the connection count or
+the server's timing, and a run deletes the same candidates every time. With
+`release = "session-sequential"` a request is entered as it is released,
+which within a session is trace order and across sessions depends on the
+server's timing, so the candidates can differ between runs. The chunks of
+each group of DELs (a session's end, or one divergence) are decided once,
+just before the group's first `DEL` is sent, against the tracker at that
+moment.
 
 **On the server.**
 
@@ -526,6 +533,17 @@ not counted in `no_full_chunk`.
   `connections` is the most that can be in flight. A request that starts late
   because none was free, or because the generator fell behind, starts at once
   and `schedule_lag` records by how much: read it before the other numbers.
+- **Session-sequential** (`release = "session-sequential"`, `speedup > 0`):
+  a session's first request is due at its trace time divided by `speedup`,
+  and each later one its trace gap divided by `speedup` after the previous
+  request of its session finished (its SETs answered). This is the timing a
+  trace whose timestamps assume zero serving latency needs, such as the
+  LMCache agentic dataset's (`cachesim convert -f lmcache-agentic`); without
+  it a session's requests can overlap. `max_sessions` caps the sessions
+  running at once, and `decode_tokens_per_sec` adds a decode time per
+  request; without it the release is gaps only, which shrinks the working set
+  the store sees against an engine that spends time generating each response.
+  `docs/reference.md` "Session-sequential release" has the rules.
 - **Closed loop** (`speedup = 0`): every connection starts its next trace
   request as soon as its previous one finished, so `connections` is the
   concurrency. Trace timestamps are ignored. Results say `"timing":
