@@ -72,6 +72,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a kvtrace version 1 request trace that `[workload.kv_replay]` replays as it is. The request
   format and `cachetrace` are unchanged, so neither `kv_replay` nor `trace_replay` behaves
   differently. (#328)
+- `kvtrace` and `cachetrace` come from cachesim e85f1d0 (was 97a53a3). Those commits add kvtrace's
+  converters for the LMCache agentic dataset (`cachesim convert -f lmcache-agentic`) and for
+  PrefixSim's `lcp` block traces (`cachesim convert -f lcp`, the Chutes and FreeInference traces of
+  harvardMadsys/2026_prefixcache). Both write a kvtrace version 1 request trace that
+  `[workload.kv_replay]` replays as it is. Their new dependencies (a chat-template engine, a
+  tokenizer, zstd) sit behind kvtrace features that cachecannon leaves off, and nothing under
+  `cachetrace` changed, so neither `kv_replay` nor `trace_replay` behaves differently. (#341)
 
 ### Security
 - hdf5-metno is updated from 0.13.0 to 0.15.5 for RUSTSEC-2026-0719 (stack buffer overflow in
