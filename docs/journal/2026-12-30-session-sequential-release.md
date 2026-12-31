@@ -167,6 +167,20 @@ failing loads are close, so load alone does not separate them. All three pass
 in CI on ubuntu and macos. The timestamp path is unchanged by this round,
 which adds one comment in `src/kvreplay.rs`.
 
+After the second review's fixes, same host and build: `cargo test --lib
+kvreplay` passed 23 of 23. `cargo test --test kv_replay -- --test-threads=1`
+passed 70 of 75 at a load average of 140-190; the five that failed all hit a
+wall-clock bound: `kv_replay_open_loop_follows_the_trace_clock` (711 ms
+between two lookups, against at most 689 ms), two runs of 42 s and 47 s
+against the 30 s bound (`..._requests_sharing_a_req_id_all_finish` and
+`kv_replay_store_fails_when_no_store_connection_reconnects`, their rows
+otherwise as expected), and `..._read_error_after_the_start_...` and
+`..._streams_a_trace_longer_than_the_read_ahead` ("ran to duration"). Rerun
+alone at 144-191, the first three passed. The last two failed again alone, at
+59-96 s, on this change, and on the base commit 6f040b0 at 70-78 s with the
+load average at 90-146 (there `streams` failed at 30.6 s and `read_error`
+passed in an earlier run at 141). Neither takes the session-sequential path.
+
 ## Replay against Valkey
 
 A completion check, not a performance measurement. cachecannon 2942db9
