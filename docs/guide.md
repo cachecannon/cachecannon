@@ -654,9 +654,10 @@ replies arrive, with no wait for an engine's scheduler, and each is sent when
 a load- or store-priority connection is free. In open loop that is the timing
 of an engine that starts loading while the request still waits for a
 scheduling slot, and earlier than one that loads only once the request is
-scheduled; the paper behind py-kvcache (arXiv 2609.11744) measures how much a
-load hidden by queueing saves. The order per request is the same either way:
-EXISTS, then GETs of the contiguous hit prefix, then SETs.
+scheduled; the paper behind py-kvcache (arXiv 2609.11744, §7.2) measures how
+much time to first token falls when the load starts while the request waits.
+The order per request is the same either way: EXISTS, then GETs of the
+contiguous hit prefix, then SETs.
 
 In both modes the engine's scheduling is not modelled: a store is queued as
 soon as the load finishes, not when the engine would have computed the KV it
@@ -679,30 +680,35 @@ sends its own EXISTS.
   chunk from the secondary tier again before a request has read it. At
   v0.22.0 (0b3ba88) and v0.31.0 (db9527a), `TieringOffloadingManager.lookup`
   queues a promotion (`_initiate_promotion`) whenever it finds a chunk only on
-  a secondary tier, for any waiting request it looks up, scheduled next or
-  not. At v0.36.0 (770a0d5) `lookup` is discovery-only and `commit_hits`
+  a secondary tier and the primary tier has room for it, for any waiting
+  request it looks up, scheduled next or not. At v0.36.0 (770a0d5) `lookup` is discovery-only and `commit_hits`
   queues the promotion while the request is considered for scheduling
   ([vllm#73187](https://github.com/vllm-project/vllm/pull/73187)); committed
   chunks are pinned
   ([vllm#71363](https://github.com/vllm-project/vllm/pull/71363)), but
   `on_schedule_end` releases the pins of a request that was not scheduled and
   has nothing pending, so a chunk can be evicted from the primary tier and
-  promoted again. On SCBench with vLLM v0.22, arXiv 2609.11744 measured
-  3.4 TB read from disk by vLLM's tiering against 85 GB by py-kvcache; no
-  later version has been measured. The issue
+  promoted again. On SCBench with a fork of vLLM v0.22, arXiv 2609.11744
+  measured 3.4 TB read from disk by vLLM's tiering against 85 GB by
+  py-kvcache; it measured no later version. On vLLM main at 67984f1, which
+  has both changes, [vllm#67052](https://github.com/vllm-project/vllm/pull/67052)
+  reports 506 of 4,228 promoted chunks evicted unread, and 506 repeat
+  allocations, with a 24 MB CPU tier. The issue
   ([vllm#49902](https://github.com/vllm-project/vllm/issues/49902)) was
   closed as not planned on 2026-12-05, and the fix proposed in
   [vllm#50014](https://github.com/vllm-project/vllm/pull/50014) was open on
-  2026-12-31. These are readings of the source at those tags, not runs.
+  2026-12-31. The statements about `lookup`, `commit_hits` and
+  `on_schedule_end` are from reading the source at those tags, not from runs.
   The replay sends each request's GETs once.
 - Shared in-flight reads. vLLM's tiering manager at v0.22.0, v0.31.0 and
   v0.36.0 issues one secondary-tier read for a chunk while it is in flight,
   and a later request that needs the chunk waits for that read: at v0.22.0
   and v0.31.0 `_initiate_promotion` allocates the primary slot at once, so
-  the next `lookup` sees it in flight; at v0.36.0 `lookup` and
-  `_initiate_promotion` check `_inflight_promotion_keys`. py-kvcache does the
-  same (arXiv 2609.11744, §6.5). The replay sends a GET per request, so
-  requests that need the same chunk at once each send one.
+  the next `lookup` sees it in flight; at v0.36.0 `commit_hits` records a
+  queued promotion in `_inflight_promotion_keys`, which `lookup` and later
+  commits check. py-kvcache does the same (arXiv 2609.11744, §6.5). The
+  replay sends a GET per request, so requests that need the same chunk at
+  once each send one.
 - LMCache's local CPU tier and the engine's own GPU prefix cache, in a
   version 1 trace. `local_cpu` defaults to true with `max_local_cpu_size`
   5 GB (`lmcache/v1/config.py:91-96`), and a lookup that finds a chunk there
