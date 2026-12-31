@@ -347,7 +347,9 @@ how tokens are counted, and what a version 2 trace changes.
 ```toml
 [workload.kv_replay]
 # kvtrace request trace (Parquet), in timestamp order (kvtrace enforces it).
-# Read during the run, at most 16,384 requests ahead of the replay.
+# Read during the run, at most 16,384 requests ahead of the replay; with
+# release = "session-sequential", requests read and not yet due are held too
+# (see "Reading" below).
 trace = "requests.parquet"
 
 # Trace time is divided by this: 10 replays ten times faster than recorded.
@@ -444,6 +446,24 @@ client = "lmcache"
 #                            SETs
 # Config load refuses [resp] module = "largeobj" and protocol = "dma".
 # del_dead = "off"
+
+# When a trace request is released (see "Session-sequential release" below):
+# "timestamp"          - at its trace time divided by speedup, or with
+#                        speedup = 0 as connections free up (default)
+# "session-sequential" - a session's first request at its trace time divided
+#                        by speedup; each later one its gap (its timestamp
+#                        minus the previous request's) divided by speedup
+#                        after the previous request of its session finished.
+#                        Needs speedup > 0
+# release = "timestamp"
+# release = "session-sequential": sessions running at once, admitted in trace
+# order of their first request. Unset (the default) is no limit.
+# max_sessions = 16
+# release = "session-sequential": model each request's decode as its
+# output_tokens at this many tokens per second of trace time; the next gap
+# starts at the later of the request's finish and the end of its load plus
+# that decode, divided by speedup. Unset (the default) models no decode.
+# decode_tokens_per_sec = 50
 ```
 
 The object id is kvtrace's `chunk << 16 | slot << 12 | rank`, with slot 0.
@@ -529,8 +549,11 @@ with connections but no store connection or no other connection;
 connections but no load- or store-priority connection or no lookup
 connection; `store_queue` without `store_connections` or `client = "vllm"`,
 or at 0; `rate_limit`; `[workload.saturation_search]`; `prefill`;
-`backfill_on_miss`; `read_values`; `[workload.append]`; and `del_dead` with
-`[resp] module = "largeobj"` or `protocol = "dma"`. Rejected
+`backfill_on_miss`; `read_values`; `[workload.append]`; `del_dead` with
+`[resp] module = "largeobj"` or `protocol = "dma"`; `release =
+"session-sequential"` with `speedup = 0`; `max_sessions` at 0; a
+`decode_tokens_per_sec` that is not finite and above 0; and `max_sessions` or
+`decode_tokens_per_sec` without `release = "session-sequential"`. Rejected
 when the run starts: an empty trace, a trace file kvtrace cannot open, with
 `del_dead` on a version 2 trace or a request without a `session_id`, a
 model with recurrent state (a hybrid linear-attention model), under
@@ -543,7 +566,103 @@ per-worker maximum of 65,535. A read error
 its first 16,384 requests ends the run after precheck, before any trace
 request is sent; a corrupt batch is found when the reader reaches its first
 row. One found later stops the replay at that row; the requests already read
-finish, the results print, and the run exits with the error.
+finish, the results print, and the run exits with the error. With
+`release = "session-sequential"` or `del_dead`, the pass over the whole trace
+at load finds such an error, and the run does not start.
+
+#### Session-sequential release
+
+`release = "session-sequential"` replays a trace whose timestamps assume zero
+serving latency, such as `cachesim convert -f lmcache-agentic` writes by
+default (footer `kvtrace.converter.timing = session-sequential`,
+`timestamps_wall_clock = false`): a session's consecutive requests are the
+client-side gap apart, measured from the end of the previous response. With
+`release = "timestamp"` such a trace's requests are released at their
+timestamps whatever the server's latency, so one session's requests can
+overlap; the run logs a warning when the footer says `session-sequential` and
+`release` is not.
+
+- **Due times.** A session's first request is due at its timestamp, measured
+  from the trace's first request, divided by `speedup`; with `max_sessions`,
+  at the later of that and the time a slot freed. A later request is due its
+  gap, its timestamp minus the previous request's, divided by `speedup`,
+  after the previous request of its session finished. A request with no
+  `session_id` is a session of its own, keyed on its `req_id`; without
+  `max_sessions`, and with no `req_id` repeated, it is due at its timestamp
+  divided by `speedup`, as under `release = "timestamp"`. Requests with no
+  `session_id` that share a `req_id` are one session and run one after the
+  other.
+- **Finished** is where the replay counts a request finished or failed: its
+  SETs answered, wherever they were sent (inline, on a store connection with
+  `store_connections`, or as tasks with `client = "vllm"`), or at once when
+  it has nothing to store or its store was dropped at a full `store_queue`;
+  with `del_dead`, after the session-end DEL. Not the end of its load: a
+  serving engine stores a prompt's KV before its response's decode ends, so
+  the next request of the session finds every chunk the previous one stored,
+  as it would against an engine.
+- **Decode.** Without `decode_tokens_per_sec`, the release is gaps only: a
+  session's requests follow each other by their gaps plus the store's own
+  latency, with no time for the model to generate the response. Sessions
+  then run faster than they would against an engine, so fewer of them are
+  live at once, and each holds its chunks for less of the run: the working
+  set the store sees at once is smaller than against an engine, and a
+  bounded store scores better than it would. With `decode_tokens_per_sec`,
+  a request's decode is its `output_tokens` at that rate, in trace time, run
+  from the end of its load and divided by `speedup`, and the gap starts at
+  the later of the decode's end and the request's finish. Prefill compute is
+  not modelled either way.
+- **`max_sessions`.** At most this many sessions run at once. Sessions are
+  admitted in trace order of their first request; one is over when its last
+  request in the trace has finished, and the next waiting session's first
+  request is then due at the later of its timestamp divided by `speedup` and
+  that time. How many sessions are live at once decides how many chunks the
+  store must hold, which is why it is a setting rather than a consequence of
+  `connections`.
+- **Schedule lag** (`kv_schedule_lag`, `lag_ns`) is a request's start minus
+  its due time as defined above, so it counts only the generator's own
+  lateness: a session waiting for its previous request, or for a slot, is
+  not lag. `ready_ns` runs from the due time.
+- **Failures.** A failed request, including one that timed out or whose
+  connection closed, is over when it is counted failed, and its session's
+  next request is due its gap after that. A failure does not hold its session
+  or the run. With `client = "vllm"` a request fails at its first failed SET
+  while its other SET tasks may still be queued or in flight, so those can
+  overlap the session's next request: the requests of a session never
+  overlap except after such a failure.
+- **Sessions over workers.** One gate, shared by every worker, holds each
+  session's requests until they are due and keeps the released ones by due
+  time; a worker's dispatcher hands the earliest due one to an idle
+  connection and otherwise sleeps until it is due, so the schedule is still
+  one timer per worker. A request released by a finish on a worker wakes that
+  worker's dispatcher; another worker's dispatcher finds it at its next
+  wakeup, at most 50 ms later.
+- **Reading.** The gate reads the trace up to one request past the present
+  in trace time, and every due time is at least the request's timestamp
+  divided by `speedup`. A dispatcher with an idle connection sleeps no later
+  than the trace time of the last request read, even when that request is
+  held, so the requests behind it are read when they come due: a request is
+  read late only when no worker has an idle connection or the reader thread
+  is behind (`kv_trace_read_waits`). Requests read and not yet due are held in
+  memory, beyond the 16,384 of the read-ahead: every request of a session
+  behind its trace time and, with `max_sessions`, every request of every
+  waiting session read so far, up to the whole trace. A pass over the whole
+  trace at load counts each session's requests, so a session's last request
+  is known.
+- **`idle_ttl`** applies unchanged: the server TTL is `idle_ttl / speedup`,
+  and gaps are scaled by the same `speedup`.
+- **`del_dead`** applies. Its tracker enters requests as they are released,
+  which within a session is trace order and across sessions depends on the
+  server's timing, so which chunks are DELed can differ between runs. A
+  session's requests do not overlap, so a session-end DEL follows the
+  session's last store, except after a failed request's SETs as described
+  under "Failures".
+- **Sub-agent sessions.** A FreeInference trace converted with
+  `--subagent-sessions own` (the default) gives a sub-agent its own session,
+  and on week 2026-06-28, the one week checked, no request starts before an
+  earlier one of its session ends, so this release keeps the recorded order;
+  use `own`. Under `root`, a parent and its sub-agents share a session id and
+  are serialized together: a sub-agent request that overlapped its parent in
+  the recording waits for it.
 
 #### KV replay results
 
@@ -551,14 +670,15 @@ The config summary describes the replay instead of the synthetic keyspace,
 which a KV replay ignores. The JSON `config` line has no `keyspace`,
 `key_size` or `value_size`, and gains a `kv_replay` object with `trace`,
 `speedup` (0 for closed loop), `model_config`, `kv_dtype` and
-`kv_bytes_per_token` (whichever are set), `mla` and `write_rule`. The clean
+`kv_bytes_per_token` (whichever are set), `mla`, `write_rule`, `release`,
+and `max_sessions` and `decode_tokens_per_sec` when set. The clean
 and verbose formats print the same as one workload line.
 
 The JSON `result` line gains a `kv_replay` object:
 
 | Field | Meaning |
 |-------|---------|
-| `timing` | `"open-loop"` or `"closed-loop"` |
+| `timing` | `"open-loop"`, `"session-sequential"` or `"closed-loop"` |
 | `speedup` | Trace time divisor; 0 in closed loop |
 | `write_rule` | `"set-from-miss"` or `"insert-if-absent"` |
 | `trace_requests` | Requests in the trace |
@@ -577,7 +697,7 @@ The JSON `result` line gains a `kv_replay` object:
 | `load` | Per request with GETs: first GET sent to last GET reply. With `client = "vllm"`, the GETs queued to the last GET reply |
 | `store` | Per request with SETs: first SET sent to last SET reply. With queued stores, the store queued to its last SET reply |
 | `load_per_1k_cached_tokens` | Per request with GETs and cached tokens: `load × 1000 / cached_tokens`. Its `count` can be below `load`'s: a request whose first GET returned nil has a load time and no cached tokens |
-| `schedule_lag` | Open loop only, per request: start minus the time the trace scheduled it |
+| `schedule_lag` | Open loop only, per request: start minus the time the trace scheduled it (with `release = "session-sequential"`, its due time; see "Session-sequential release") |
 | `ready` | Per request with a lookup: the time the trace scheduled it (open loop) or its start (closed loop) to its last GET reply, or to its last EXISTS reply when it loads nothing. The time until an engine could start computing the uncached tokens, without the engine's own scheduling |
 | `client` | `"lmcache"` or `"vllm"` |
 | `store_connections` | As configured; with `client = "lmcache"`, 0 when each request stores on the connection that loaded |
@@ -1154,7 +1274,7 @@ Each snapshot contains the full set of metrics. The file uses the metriken expos
 | `kv_store_queue_time` | KV replay with queued stores, per trace request with SETs: store queued to its first SET sent |
 | `kv_ready_time` | KV replay, per trace request with a lookup: scheduled time (open loop) or start (closed loop) to the end of the load, or of the lookup when it loads nothing |
 | `kv_load_time_per_1k_tokens` | KV replay, per trace request with cached tokens: load time × 1000 / cached tokens |
-| `kv_schedule_lag` | KV replay, open loop, per trace request: start minus scheduled time |
+| `kv_schedule_lag` | KV replay, open loop, per trace request: start minus scheduled time (with `release = "session-sequential"`, the due time after the previous request of its session) |
 
 ### Programmatic Analysis
 

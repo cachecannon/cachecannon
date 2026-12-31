@@ -513,6 +513,26 @@ pub struct KvReplay {
     /// session's previous request. Default `"off"`. See `crate::kvreplay`.
     #[serde(default)]
     pub del_dead: KvDelDead,
+    /// When a trace request is released. Default `"timestamp"`: at its
+    /// timestamp divided by `speedup`, or with `speedup = 0` as connections
+    /// free up. `"session-sequential"`: a session's first request at its
+    /// timestamp divided by `speedup`, and each later one the difference of
+    /// the two timestamps, divided by `speedup`, after the previous request
+    /// of its session finished. See `crate::kvreplay`.
+    #[serde(default)]
+    pub release: KvRelease,
+    /// With `release = "session-sequential"`: sessions running at once,
+    /// admitted in trace order of their first request. Unset (the default)
+    /// is no limit.
+    #[serde(default)]
+    pub max_sessions: Option<usize>,
+    /// With `release = "session-sequential"`: model each request's decode as
+    /// its `output_tokens` at this many tokens per second of trace time, run
+    /// from the end of its load. The session's next gap starts at the later
+    /// of the decode's end and the request's finish. Unset (the default)
+    /// models no decode.
+    #[serde(default)]
+    pub decode_tokens_per_sec: Option<f64>,
 }
 
 impl KvReplay {
@@ -638,6 +658,28 @@ impl KvDelDead {
     /// DEL at a divergence too.
     pub fn divergence(self) -> bool {
         self == Self::SessionEndDivergence
+    }
+}
+
+/// When a KV replay releases a trace request (`release`).
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum KvRelease {
+    /// At its timestamp divided by `speedup` (open loop), or as connections
+    /// free up (`speedup = 0`, closed loop).
+    #[default]
+    Timestamp,
+    /// A session's next request the trace's gap, divided by `speedup`, after
+    /// its previous request finished.
+    SessionSequential,
+}
+
+impl KvRelease {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timestamp => "timestamp",
+            Self::SessionSequential => "session-sequential",
+        }
     }
 }
 
@@ -1738,6 +1780,34 @@ impl Config {
             );
         }
         self.validate_kv_store_connections(kv)?;
+        if kv.release == KvRelease::SessionSequential {
+            // A gap divided by 0 has no length; closed loop has no clock.
+            if kv.speedup == 0.0 {
+                return bad(
+                    "release = \"session-sequential\" needs speedup > 0: it scales the trace's \
+                     gaps by 1 / speedup, and speedup = 0 (closed loop) has no trace clock",
+                );
+            }
+            if kv.max_sessions == Some(0) {
+                return bad("max_sessions must be >= 1 (unset for no limit)");
+            }
+            if let Some(rate) = kv.decode_tokens_per_sec
+                && !(rate.is_finite() && rate > 0.0)
+            {
+                return bad(&format!(
+                    "decode_tokens_per_sec must be finite and > 0, got {rate}"
+                ));
+            }
+        } else {
+            for (set, key) in [
+                (kv.max_sessions.is_some(), "max_sessions"),
+                (kv.decode_tokens_per_sec.is_some(), "decode_tokens_per_sec"),
+            ] {
+                if set {
+                    return bad(&format!("{key} needs release = \"session-sequential\""));
+                }
+            }
+        }
         if kv.idle_ttl.is_some() {
             if let Err(e) = kv.server_ttl_secs() {
                 return bad(&e);
@@ -2317,6 +2387,70 @@ mod validation_tests {
         }
         // The same module without idle_ttl loads.
         kv_config("kv_bytes_per_token = 4", "[resp]\nmodule = \"largeobj\"").unwrap();
+    }
+
+    #[test]
+    fn kv_replay_release_session_sequential_keys() {
+        let release = |kv: &str| {
+            kv_config(&format!("kv_bytes_per_token = 4\n{kv}"), "")
+                .map(|c| c.workload.kv_replay.unwrap())
+        };
+        assert_eq!(release("").unwrap().release, KvRelease::Timestamp);
+        assert_eq!(
+            release("release = \"timestamp\"").unwrap().release,
+            KvRelease::Timestamp
+        );
+        let kv = release(
+            "release = \"session-sequential\"\nmax_sessions = 16\ndecode_tokens_per_sec = 50",
+        )
+        .unwrap();
+        assert_eq!(kv.release, KvRelease::SessionSequential);
+        assert_eq!(kv.max_sessions, Some(16));
+        assert_eq!(kv.decode_tokens_per_sec, Some(50.0));
+        for (kv, want) in [
+            (
+                "release = \"session-sequential\"\nspeedup = 0",
+                "needs speedup > 0",
+            ),
+            (
+                "release = \"session-sequential\"\nmax_sessions = 0",
+                "max_sessions must be >= 1",
+            ),
+            (
+                "release = \"session-sequential\"\ndecode_tokens_per_sec = 0",
+                "decode_tokens_per_sec must be finite and > 0",
+            ),
+            (
+                "release = \"session-sequential\"\ndecode_tokens_per_sec = -1.0",
+                "decode_tokens_per_sec must be finite and > 0",
+            ),
+            (
+                "release = \"session-sequential\"\ndecode_tokens_per_sec = nan",
+                "decode_tokens_per_sec must be finite and > 0",
+            ),
+            (
+                "release = \"session-sequential\"\ndecode_tokens_per_sec = inf",
+                "decode_tokens_per_sec must be finite and > 0",
+            ),
+            (
+                "release = \"session-sequential\"\ndecode_tokens_per_sec = -inf",
+                "decode_tokens_per_sec must be finite and > 0",
+            ),
+            ("max_sessions = 4", "max_sessions needs release"),
+            (
+                "decode_tokens_per_sec = 50",
+                "decode_tokens_per_sec needs release",
+            ),
+        ] {
+            let err = release(kv).unwrap_err().to_string();
+            assert!(err.contains(want), "{kv}: {err}");
+        }
+        assert!(release("release = \"session\"").is_err());
+        // idle_ttl and del_dead apply.
+        release(
+            "release = \"session-sequential\"\nidle_ttl = \"300s\"\ndel_dead = \"session-end\"",
+        )
+        .unwrap();
     }
 
     #[test]

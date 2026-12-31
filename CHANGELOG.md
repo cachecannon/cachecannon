@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `[workload.kv_replay] release = "session-sequential"` replays a trace whose timestamps assume zero
+  serving latency, such as `cachesim convert -f lmcache-agentic` writes: a session's first request
+  is due at its timestamp divided by `speedup`, and each later one its gap (its timestamp minus the
+  previous request's) divided by `speedup` after the previous request of its session finished, its
+  SETs answered or its request failed, so a session's requests do not overlap (with `client =
+  "vllm"`, the SETs of a request that failed at an earlier SET can). `max_sessions` caps the
+  sessions running at once, admitted in trace order, and `decode_tokens_per_sec` adds each request's
+  `output_tokens` as decode time from the end of its load; unset, the release is gaps only.
+  `kv_schedule_lag` is measured from that due time. A request without a `session_id` is a session of
+  its own, keyed on its `req_id`; such requests sharing a `req_id` run one after the other. Requests
+  read and not yet due are held in memory, beyond the 16,384-request read-ahead, up to the whole
+  trace when sessions run behind trace time. Config load refuses `speedup = 0` with it, and
+  `max_sessions` or `decode_tokens_per_sec` without it. `idle_ttl` and `del_dead` apply; with
+  `del_dead`, requests enter its tracker as they are released. A trace whose footer says
+  `kvtrace.converter.timing = session-sequential`, replayed with `release = "timestamp"` (the
+  default), logs a warning. The JSON config line gains `release`, and `max_sessions` and
+  `decode_tokens_per_sec` when set, and the results' `timing` reads `"session-sequential"`.
+  `"timestamp"` sends the same requests at the same times as before. (#340)
 - `[workload.kv_replay] del_dead` deletes chunks no live session needs. `"session-end"`: once a
   session's last request in the trace has been claimed and its requests' SETs are answered, the
   replay sends `DEL` for every object of the chunks the session touched that no live session has
@@ -48,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version 1 trace replays as before.
 
 ### Changed
+- The kv_replay dispatcher's sleep under `release = "session-sequential"` moved into a function of
+  its own (`session_wait_on`), so that tests drive it: tests now fail if the sleep stops clearing
+  its release flag, if the dispatcher stops setting the wakeup a release is measured against, or if
+  a request ending stops waking the dispatcher. No change of behaviour.
 - `[workload.kv_replay] requests_out` has three more columns at the end of each row:
   `local_chunks`, `gpu_skip_chunks` and `exists` (the `EXISTS` the request sent). For a version 1
   trace the first two are 0. A script that reads columns by position keeps working; one that
@@ -72,6 +94,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a kvtrace version 1 request trace that `[workload.kv_replay]` replays as it is. The request
   format and `cachetrace` are unchanged, so neither `kv_replay` nor `trace_replay` behaves
   differently. (#328)
+- `kvtrace` and `cachetrace` come from cachesim e85f1d0 (was 97a53a3). Those commits add kvtrace's
+  converters for the LMCache agentic dataset (`cachesim convert -f lmcache-agentic`) and for
+  PrefixSim's `lcp` block traces (`cachesim convert -f lcp`, the Chutes and FreeInference traces of
+  harvardMadsys/2026_prefixcache). Both write a kvtrace version 1 request trace that
+  `[workload.kv_replay]` replays as it is. Their new dependencies (a chat-template engine, a
+  tokenizer, zstd) sit behind kvtrace features that cachecannon leaves off, and nothing under
+  `cachetrace` changed, so neither `kv_replay` nor `trace_replay` behaves differently. (#341)
 
 ### Security
 - hdf5-metno is updated from 0.13.0 to 0.15.5 for RUSTSEC-2026-0719 (stack buffer overflow in

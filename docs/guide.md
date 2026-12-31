@@ -259,7 +259,10 @@ does not store a partial chunk.
 
 Rows are in timestamp order; kvtrace's writer and reader both enforce it. A
 reader thread streams the file during the run, at most 16,384 requests ahead
-of the replay, so memory does not grow with trace length. At startup the
+of the replay, so memory does not grow with trace length, except with
+`release = "session-sequential"`: there requests read and not yet due are held
+too, up to the whole trace when sessions run behind their trace time
+(`docs/reference.md`, "Reading"). At startup the
 replay reads the first request and the most chunks in any request (the
 footer's `kvtrace.max_chunks`, or a pass over the `chunks` column for a file
 without it), which sizes the send pool, and the reader thread starts filling
@@ -267,7 +270,9 @@ its read-ahead. When precheck completes the run waits for the read-ahead to
 fill. A read error found while filling it, including a row out of timestamp
 order, ends the run with that error before any trace request is sent. A read
 error found later stops the replay at that row: the requests already read
-finish, the results print, and the run exits with the error.
+finish, the results print, and the run exits with the error. With
+`release = "session-sequential"` or `del_dead`, the pass over the whole trace
+at load finds such an error, and the run does not start.
 `kv_trace_read_waits` counts dispatcher polls (one per worker per
 millisecond) that found a connection idle and the reader behind. In open
 loop that wait is part of `kv_schedule_lag`; in closed loop it lowers the
@@ -437,11 +442,15 @@ changes a chunk plus 35 of the 50 `switch` requests
 
 **The order.** One tracker, shared by every worker, counts per chunk the live
 sessions that have touched it. A request is entered as it is claimed, under
-one lock with taking it from the trace reader, so the tracker follows trace
-order whatever the connection count or the server's timing, and a run
-deletes the same candidates every time. The chunks of each group of DELs (a
-session's end, or one divergence) are decided once, just before the group's
-first `DEL` is sent, against the tracker at that moment.
+one lock with taking it from the trace reader, so with `release =
+"timestamp"` the tracker follows trace order whatever the connection count or
+the server's timing, and a run deletes the same candidates every time. With
+`release = "session-sequential"` a request is entered as it is released,
+which within a session is trace order and across sessions depends on the
+server's timing, so the candidates can differ between runs. The chunks of
+each group of DELs (a session's end, or one divergence) are decided once,
+just before the group's first `DEL` is sent, against the tracker at that
+moment.
 
 **On the server.**
 
@@ -526,6 +535,17 @@ not counted in `no_full_chunk`.
   `connections` is the most that can be in flight. A request that starts late
   because none was free, or because the generator fell behind, starts at once
   and `schedule_lag` records by how much: read it before the other numbers.
+- **Session-sequential** (`release = "session-sequential"`, `speedup > 0`):
+  a session's first request is due at its trace time divided by `speedup`,
+  and each later one its trace gap divided by `speedup` after the previous
+  request of its session finished (its SETs answered). This is the timing a
+  trace whose timestamps assume zero serving latency needs, such as the
+  LMCache agentic dataset's (`cachesim convert -f lmcache-agentic`); without
+  it a session's requests can overlap. `max_sessions` caps the sessions
+  running at once, and `decode_tokens_per_sec` adds a decode time per
+  request; without it the release is gaps only, which shrinks the working set
+  the store sees against an engine that spends time generating each response.
+  `docs/reference.md` "Session-sequential release" has the rules.
 - **Closed loop** (`speedup = 0`): every connection starts its next trace
   request as soon as its previous one finished, so `connections` is the
   concurrency. Trace timestamps are ignored. Results say `"timing":
@@ -629,6 +649,16 @@ load- and store-priority connection is busy. A lookup connection holds its
 request until the load finishes, so the lookup connections bound the
 requests looking up or loading at once.
 
+With `client = "vllm"` a request's GETs are queued as soon as its EXISTS
+replies arrive, with no wait for an engine's scheduler, and each is sent when
+a load- or store-priority connection is free. In open loop that is the timing
+of an engine that starts loading while the request still waits for a
+scheduling slot, and earlier than one that loads only once the request is
+scheduled; the paper behind py-kvcache (arXiv 2609.11744, §7.2) measures how
+much time to first token falls when the load starts while the request waits.
+The order per request is the same either way: EXISTS, then GETs of the
+contiguous hit prefix, then SETs.
+
 In both modes the engine's scheduling is not modelled: a store is queued as
 soon as the load finishes, not when the engine would have computed the KV it
 stores. vLLM's backpressure policies (vLLM main as of 2026-11,
@@ -645,6 +675,42 @@ sends its own EXISTS.
 
 ### What is not modelled
 
+- Repeated promotion. With a primary tier in front of the network store,
+  vLLM's tiering manager (`vllm/v1/kv_offload/tiering/manager.py`) can read a
+  chunk from the secondary tier again before a request has read it. At
+  v0.22.0 (0b3ba88) and v0.31.0 (db9527a), `TieringOffloadingManager.lookup`
+  queues a promotion (`_initiate_promotion`) whenever it finds a chunk only on
+  a secondary tier and the primary tier has room for it, for any waiting
+  request it looks up, scheduled next or not. At v0.36.0 (770a0d5) `lookup`
+  is discovery-only and `commit_hits` queues the promotion while the request
+  is considered for scheduling
+  ([vllm#73187](https://github.com/vllm-project/vllm/pull/73187)); committed
+  chunks are pinned
+  ([vllm#71363](https://github.com/vllm-project/vllm/pull/71363)), but
+  `on_schedule_end` releases the pins of a request that was not scheduled and
+  has nothing pending, so a chunk can be evicted from the primary tier and
+  promoted again. On SCBench with a fork of vLLM v0.22, arXiv 2609.11744
+  measured 3.4 TB read from disk by vLLM's tiering against 85 GB by
+  py-kvcache; it measured no later version. On vLLM main at 67984f1, which
+  has both changes,
+  [vllm#67052](https://github.com/vllm-project/vllm/pull/67052)
+  reports 506 of 4,228 promoted chunks evicted unread, and 506 repeat
+  allocations, with a 24 MB CPU tier. The issue
+  ([vllm#49902](https://github.com/vllm-project/vllm/issues/49902)) was
+  closed as not planned on 2026-12-05, and the fix proposed in
+  [vllm#50014](https://github.com/vllm-project/vllm/pull/50014) was open on
+  2026-12-31. The statements about `lookup`, `commit_hits` and
+  `on_schedule_end` are from reading the source at those tags, not from runs.
+  The replay sends each request's GETs once.
+- Shared in-flight reads. vLLM's tiering manager at v0.22.0, v0.31.0 and
+  v0.36.0 issues one secondary-tier read for a chunk while it is in flight,
+  and a later request that needs the chunk waits for that read: at v0.22.0
+  and v0.31.0 `_initiate_promotion` allocates the primary slot at once, so
+  the next `lookup` sees it in flight; at v0.36.0 `commit_hits` records a
+  queued promotion in `_inflight_promotion_keys`, which `lookup` and later
+  commits check. py-kvcache does the same (arXiv 2609.11744, §6.5). The
+  replay sends a GET per request, so requests that need the same chunk at
+  once each send one.
 - LMCache's local CPU tier and the engine's own GPU prefix cache, in a
   version 1 trace. `local_cpu` defaults to true with `max_local_cpu_size`
   5 GB (`lmcache/v1/config.py:91-96`), and a lookup that finds a chunk there

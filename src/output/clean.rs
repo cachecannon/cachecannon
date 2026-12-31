@@ -499,6 +499,8 @@ impl OutputFormatter for CleanFormatter {
             println!();
             let timing = if kv.closed_loop {
                 "closed loop".to_string()
+            } else if kv.session_sequential {
+                format!("session-sequential at {}x trace speed", kv.speedup)
             } else {
                 format!("open loop at {}x trace speed", kv.speedup)
             };

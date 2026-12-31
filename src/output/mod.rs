@@ -20,6 +20,8 @@ pub(crate) fn kv_workload_summary(kv: &KvReplay) -> String {
     // Spelled as `KvReplay::load` logs it.
     let timing = if kv.speedup == 0.0 {
         "closed-loop".to_string()
+    } else if kv.release == crate::config::KvRelease::SessionSequential {
+        format!("session-sequential at {}x", kv.speedup)
     } else {
         format!("open-loop at {}x", kv.speedup)
     };
@@ -259,6 +261,9 @@ pub struct KvReplayResults {
     /// Requests were issued as fast as connections freed up, not at the
     /// trace's timestamps.
     pub closed_loop: bool,
+    /// `release = "session-sequential"`: a session's requests were released
+    /// their trace gap after the previous one finished.
+    pub session_sequential: bool,
     /// Trace time divisor in open loop; 0 in closed loop.
     pub speedup: f64,
     pub write_rule: &'static str,
@@ -348,10 +353,12 @@ impl KvReplayResults {
         }
     }
 
-    /// "closed-loop" or "open-loop".
+    /// "closed-loop", "session-sequential" or "open-loop".
     pub fn timing(&self) -> &'static str {
         if self.closed_loop {
             "closed-loop"
+        } else if self.session_sequential {
+            "session-sequential"
         } else {
             "open-loop"
         }
@@ -735,6 +742,10 @@ mod kv_summary_tests {
             (
                 "speedup = 1.5\nmodel_config = \"c.json\"",
                 "kv_replay r.parquet, open-loop at 1.5x, model c.json, set-from-miss",
+            ),
+            (
+                "speedup = 2\nkv_bytes_per_token = 4\nrelease = \"session-sequential\"",
+                "kv_replay r.parquet, session-sequential at 2x, 4 KV bytes/token, set-from-miss",
             ),
         ] {
             assert_eq!(kv_workload_summary(&kv(toml)), want, "{toml}");
