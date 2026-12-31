@@ -1979,12 +1979,7 @@ async fn run_dispatcher(dispatch: Rc<KvDispatcher>, kv: Arc<KvReplay>, shared: A
                     }
                 }
             }
-            // Without a waiting connection there is nothing to hand out:
-            // the next connection to ask wakes the dispatcher, and a release
-            // on this worker does not.
-            dispatch.wake_at.set(has_slot.then(|| now + nap));
-            dispatch_wait(&dispatch, !has_slot, nap).await;
-            dispatch.wake_at.set(None);
+            session_wait_on(&dispatch, has_slot, now + nap, ringline::sleep(nap)).await;
             continue;
         }
         let mut reader_behind = false;
@@ -2042,6 +2037,23 @@ async fn run_dispatcher(dispatch: Rc<KvDispatcher>, kv: Arc<KvReplay>, shared: A
 /// `idle` resume the sleep.
 async fn dispatch_wait(dispatch: &KvDispatcher, needs_slot: bool, nap: Duration) {
     dispatch_wait_on(dispatch, needs_slot, ringline::sleep(nap)).await;
+}
+
+/// The dispatcher's sleep under `release = "session-sequential"`, until
+/// `timer`, which ends at `until`. With a connection waiting (`has_slot`) a
+/// release on this worker due before `until` ends it
+/// ([`KvDispatcher::wake_if_before`]). Without one there is nothing to hand
+/// out: the next connection to ask wakes the dispatcher, and a release on
+/// this worker does not.
+async fn session_wait_on(
+    dispatch: &KvDispatcher,
+    has_slot: bool,
+    until: Instant,
+    timer: impl Future<Output = ()>,
+) {
+    dispatch.wake_at.set(has_slot.then_some(until));
+    dispatch_wait_on(dispatch, !has_slot, timer).await;
+    dispatch.wake_at.set(None);
 }
 
 /// [`dispatch_wait`] on `timer`.
@@ -3451,6 +3463,150 @@ mod tests {
         assert!(!poll(wait.as_mut()), "asleep");
         dispatch.wake_if_before(now);
         assert!(!poll(wait.as_mut()), "no wakeup set: not woken");
+    }
+
+    /// A release that sets the flag while the sleep is ending another way (a
+    /// connection asking, or a hand-back with a connection waiting) leaves
+    /// the flag set; clearing it as a sleep starts and ends keeps it from
+    /// ending the next sleep at once.
+    #[test]
+    fn a_release_flag_left_by_a_sleep_ended_otherwise_does_not_end_the_next() {
+        let poll = |f: std::pin::Pin<&mut dyn Future<Output = ()>>| {
+            f.poll(&mut Context::from_waker(Waker::noop())).is_ready()
+        };
+        let now = Instant::now();
+        for hand_back in [false, true] {
+            let dispatch = KvDispatcher::default();
+            dispatch.wake_at.set(Some(now + Duration::from_secs(3600)));
+            if hand_back {
+                let req = Request::new(0, 1, 16, 1, vec![1]);
+                dispatch
+                    .returned
+                    .borrow_mut()
+                    .push_back((KvJob::new(req, None, Divergence::default()), 0));
+            }
+            // A connection asking ends this sleep; with a job handed back it
+            // ends a sleep that does not need a slot too.
+            let mut wait = std::pin::pin!(dispatch_wait_on(
+                &dispatch,
+                !hand_back,
+                std::future::pending()
+            ));
+            assert!(!poll(wait.as_mut()), "asleep");
+            dispatch.waiting.borrow_mut().push_back(Slot::new());
+            dispatch.wake_if_before(now);
+            assert!(dispatch.released.get(), "the release set the flag");
+            assert!(poll(wait.as_mut()), "the connection ends the sleep");
+
+            dispatch.waiting.borrow_mut().clear();
+            dispatch.returned.borrow_mut().clear();
+            let mut wait =
+                std::pin::pin!(dispatch_wait_on(&dispatch, false, std::future::pending()));
+            assert!(
+                !poll(wait.as_mut()),
+                "hand-back {hand_back}: the next sleep is not ended by the old flag"
+            );
+        }
+    }
+
+    /// The session-sequential sleep sets the wakeup a release is measured
+    /// against while a connection is waiting, so a release due sooner ends
+    /// it; without a connection waiting it sets none. The wakeup is cleared
+    /// when the sleep ends.
+    #[test]
+    fn the_session_sequential_sleep_sets_the_wakeup_while_a_connection_waits() {
+        let poll = |f: std::pin::Pin<&mut dyn Future<Output = ()>>| {
+            f.poll(&mut Context::from_waker(Waker::noop())).is_ready()
+        };
+        let now = Instant::now();
+        let until = now + Duration::from_secs(3600);
+
+        let dispatch = KvDispatcher::default();
+        dispatch.waiting.borrow_mut().push_back(Slot::new());
+        let mut wait = std::pin::pin!(session_wait_on(
+            &dispatch,
+            true,
+            until,
+            std::future::pending()
+        ));
+        assert!(!poll(wait.as_mut()), "asleep");
+        assert_eq!(dispatch.wake_at.get(), Some(until));
+        dispatch.wake_if_before(now);
+        assert!(poll(wait.as_mut()), "a sooner release ends the sleep");
+        assert_eq!(dispatch.wake_at.get(), None, "cleared as the sleep ends");
+
+        // No connection waiting: no wakeup, and the first to ask ends it.
+        let dispatch = KvDispatcher::default();
+        let mut wait = std::pin::pin!(session_wait_on(
+            &dispatch,
+            false,
+            until,
+            std::future::pending()
+        ));
+        assert!(!poll(wait.as_mut()), "asleep");
+        assert_eq!(dispatch.wake_at.get(), None);
+        dispatch.wake_if_before(now);
+        assert!(!poll(wait.as_mut()), "a release does not wake it");
+        dispatch.waiting.borrow_mut().push_back(Slot::new());
+        assert!(poll(wait.as_mut()), "a connection asking ends the sleep");
+    }
+
+    /// A request over under `release = "session-sequential"` wakes this
+    /// worker's sleeping dispatcher when the session's next request is due
+    /// before it would wake.
+    #[test]
+    fn a_session_request_over_wakes_the_sleeping_dispatcher() {
+        let path = std::env::temp_dir().join(format!(
+            "cachecannon-kv-session-over-{}.parquet",
+            std::process::id()
+        ));
+        let mut w = kvtrace::RequestWriter::create(&path, 16, 1).unwrap();
+        for (id, ts) in [(1, 0), (2, 1_000_000)] {
+            let mut r = Request::new(ts, id, 16, 1, vec![id]);
+            r.session_id = Some(1);
+            w.write(&r).unwrap();
+        }
+        w.finish().unwrap();
+        let mut c = cfg(Some(4));
+        c.trace = path.clone();
+        c.speedup = 1.0;
+        c.release = KvRelease::SessionSequential;
+        let kv = KvReplay::load(&c).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        kv.wait_read_ahead(&AtomicBool::new(true));
+        let gate = kv.sessions.as_ref().unwrap();
+
+        // Trace time 0 an hour ago: the first request is due, the second
+        // read and held behind it.
+        let now = Instant::now();
+        let start = now - Duration::from_secs(3600);
+        kv.start_at(start);
+        let sessions::Take::Job(first) = gate.take(&kv, start, now) else {
+            panic!("the first request is due");
+        };
+        assert!(matches!(
+            gate.take(&kv, start, now),
+            sessions::Take::Wait { .. }
+        ));
+
+        let dispatch = Rc::new(KvDispatcher::default());
+        DISPATCHER.with(|d| *d.borrow_mut() = Some(Rc::clone(&dispatch)));
+        dispatch.waiting.borrow_mut().push_back(Slot::new());
+        let mut wait = std::pin::pin!(session_wait_on(
+            &dispatch,
+            true,
+            now + Duration::from_secs(3600),
+            std::future::pending()
+        ));
+        let poll = |f: std::pin::Pin<&mut dyn Future<Output = ()>>| {
+            f.poll(&mut Context::from_waker(Waker::noop())).is_ready()
+        };
+        assert!(!poll(wait.as_mut()), "asleep");
+        // Releases the second, due 1 ms after now.
+        kv.session_over(&first.req, Some(0));
+        let woken = poll(wait.as_mut());
+        DISPATCHER.with(|d| *d.borrow_mut() = None);
+        assert!(woken, "the release ends the sleep");
     }
 
     /// The send pool holds `max_key_len() + REQUEST_FRAMING` bytes per object
