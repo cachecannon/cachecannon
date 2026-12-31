@@ -677,9 +677,10 @@ sends its own EXISTS.
 - Repeated promotion. With a primary tier in front of the network store,
   vLLM's tiering manager (`vllm/v1/kv_offload/tiering/manager.py`) can read a
   chunk from the secondary tier again before a request has read it. At
-  v0.22.0 (0b3ba88) and v0.31.0 (db9527a), `TieringOffloadingManager.lookup` queues a promotion
-  (`_initiate_promotion`) whenever it finds a chunk only on a secondary tier,
-  for any waiting request it looks up, scheduled next or not. At v0.36.0
+  v0.22.0 (0b3ba88) and v0.31.0 (db9527a), `TieringOffloadingManager.lookup`
+  queues a promotion (`_initiate_promotion`) whenever it finds a chunk only on
+  a secondary tier, for any waiting request it looks up, scheduled next or
+  not. At v0.36.0
   (770a0d5) `lookup` is discovery-only and `commit_hits` queues the
   promotion while the request is considered for scheduling
   ([vllm#73187](https://github.com/vllm-project/vllm/pull/73187)); committed
