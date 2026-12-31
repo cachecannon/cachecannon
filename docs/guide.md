@@ -270,7 +270,9 @@ its read-ahead. When precheck completes the run waits for the read-ahead to
 fill. A read error found while filling it, including a row out of timestamp
 order, ends the run with that error before any trace request is sent. A read
 error found later stops the replay at that row: the requests already read
-finish, the results print, and the run exits with the error.
+finish, the results print, and the run exits with the error. With
+`release = "session-sequential"` or `del_dead`, the pass over the whole trace
+at load finds such an error, and the run does not start.
 `kv_trace_read_waits` counts dispatcher polls (one per worker per
 millisecond) that found a connection idle and the reader behind. In open
 loop that wait is part of `kv_schedule_lag`; in closed loop it lowers the
@@ -647,6 +649,15 @@ load- and store-priority connection is busy. A lookup connection holds its
 request until the load finishes, so the lookup connections bound the
 requests looking up or loading at once.
 
+With `client = "vllm"` a request's GETs are queued as soon as its EXISTS
+replies arrive, with no wait for an engine's scheduler, and each is sent when
+a load- or store-priority connection is free. In open loop that is the timing
+of an engine that starts loading while the request still waits for a
+scheduling slot, and earlier than one that loads only once the request is
+scheduled; the paper behind py-kvcache (arXiv 2609.11744) measures how much a
+load hidden by queueing saves. The order per request is the same either way:
+EXISTS, then GETs of the contiguous hit prefix, then SETs.
+
 In both modes the engine's scheduling is not modelled: a store is queued as
 soon as the load finishes, not when the engine would have computed the KV it
 stores. vLLM's backpressure policies (vLLM main as of 2026-11,
@@ -662,6 +673,36 @@ send their EXISTS concurrently and use the result at once, and every request
 sends its own EXISTS.
 
 ### What is not modelled
+
+- Repeated promotion. With a primary tier in front of the network store,
+  vLLM's tiering manager (`vllm/v1/kv_offload/tiering/manager.py`) can read a
+  chunk from the secondary tier again before a request has read it. At
+  v0.22.0 (0b3ba88) and v0.31.0 (db9527a), `TieringOffloadingManager.lookup` queues a promotion
+  (`_initiate_promotion`) whenever it finds a chunk only on a secondary tier,
+  for any waiting request it looks up, scheduled next or not. At v0.36.0
+  (770a0d5) `lookup` is discovery-only and `commit_hits` queues the
+  promotion while the request is considered for scheduling
+  ([vllm#73187](https://github.com/vllm-project/vllm/pull/73187)); committed
+  chunks are pinned
+  ([vllm#71363](https://github.com/vllm-project/vllm/pull/71363)), but
+  `on_schedule_end` releases the pins of a request that was not scheduled and
+  has nothing pending, so a chunk can be evicted from the primary tier and
+  promoted again. On SCBench with vLLM v0.22, arXiv 2609.11744 measured
+  3.4 TB read from disk by vLLM's tiering against 85 GB by py-kvcache; no
+  later version has been measured. The issue
+  ([vllm#49902](https://github.com/vllm-project/vllm/issues/49902)) was
+  closed as not planned on 2026-12-05, and the fix proposed in
+  [vllm#50014](https://github.com/vllm-project/vllm/pull/50014) was open on
+  2026-12-31. These are readings of the source at those tags, not runs.
+  The replay sends each request's GETs once.
+- Shared in-flight reads. vLLM's tiering manager at v0.22.0, v0.31.0 and
+  v0.36.0 issues one secondary-tier read for a chunk while it is in flight,
+  and a later request that needs the chunk waits for that read: at v0.22.0
+  and v0.31.0 `_initiate_promotion` allocates the primary slot at once, so
+  the next `lookup` sees it in flight; at v0.36.0 `lookup` and
+  `_initiate_promotion` check `_inflight_promotion_keys`. py-kvcache does the
+  same (arXiv 2609.11744, §6.5). The replay sends a GET per request, so
+  requests that need the same chunk at once each send one.
 
 - LMCache's local CPU tier and the engine's own GPU prefix cache, in a
   version 1 trace. `local_cpu` defaults to true with `max_local_cpu_size`
