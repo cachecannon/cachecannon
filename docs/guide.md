@@ -680,9 +680,8 @@ sends its own EXISTS.
   v0.22.0 (0b3ba88) and v0.31.0 (db9527a), `TieringOffloadingManager.lookup`
   queues a promotion (`_initiate_promotion`) whenever it finds a chunk only on
   a secondary tier, for any waiting request it looks up, scheduled next or
-  not. At v0.36.0
-  (770a0d5) `lookup` is discovery-only and `commit_hits` queues the
-  promotion while the request is considered for scheduling
+  not. At v0.36.0 (770a0d5) `lookup` is discovery-only and `commit_hits`
+  queues the promotion while the request is considered for scheduling
   ([vllm#73187](https://github.com/vllm-project/vllm/pull/73187)); committed
   chunks are pinned
   ([vllm#71363](https://github.com/vllm-project/vllm/pull/71363)), but
@@ -704,7 +703,6 @@ sends its own EXISTS.
   `_initiate_promotion` check `_inflight_promotion_keys`. py-kvcache does the
   same (arXiv 2609.11744, §6.5). The replay sends a GET per request, so
   requests that need the same chunk at once each send one.
-
 - LMCache's local CPU tier and the engine's own GPU prefix cache, in a
   version 1 trace. `local_cpu` defaults to true with `max_local_cpu_size`
   5 GB (`lmcache/v1/config.py:91-96`), and a lookup that finds a chunk there
