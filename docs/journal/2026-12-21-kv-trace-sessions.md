@@ -9,7 +9,8 @@
   Decision 2: `[workload.kv_replay] idle_ttl` sends a per-workload idle TTL.
   Measuring it on a server is a NO-GO, from an offline simulation of three of
   the traces. A DEL of a session's dead objects passed its offline rule on one
-  cell; `[workload.kv_replay] del_dead` sends it. No server has been measured.
+  cell; `[workload.kv_replay] del_dead` sends it, measured against Valkey in
+  [2026-12-30-del-dead-valkey.md](2026-12-30-del-dead-valkey.md).
   Decision 3: the LMCache agentic dataset converts with session-sequential
   timestamps (pelikan-io/cachesim#39); `kv_replay` has no mode that honours
   them yet.
@@ -313,8 +314,9 @@ past the shared prefix. Sessions ending within 15 minutes of the week's end
 
 The rule set before the run (1 pp under sampled eviction at 1% or more, on
 either week) was met, so a `kv_replay` option is proposed, to be measured
-against Valkey and compared with the model at the same `speedup`. No server has
-been measured. Reopen the exact-LRU case only with a trace that marks a session
+against Valkey and compared with the model at the same `speedup`. That
+measurement is [2026-12-30-del-dead-valkey.md](2026-12-30-del-dead-valkey.md).
+Reopen the exact-LRU case only with a trace that marks a session
 end or an invalidation as permanent.
 
 `[workload.kv_replay] del_dead` sends these DELs (2026-12-29): `"session-end"`,

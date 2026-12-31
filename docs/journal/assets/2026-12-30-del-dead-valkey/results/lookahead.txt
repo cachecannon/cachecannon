@@ -1,0 +1,14 @@
+LOOK 1
+cap 516 Lru hit 59.573 gain +0.000 sent sess 0 div 0 removed 0
+cap 516 SessEnd hit 61.974 gain +2.401 sent sess 60397 div 0 removed 32479
+cap 516 Derived hit 69.736 gain +10.163 sent sess 60397 div 33228 removed 54358
+cap 50836 Lru hit 98.065 gain +0.000 sent sess 0 div 0 removed 0
+cap 50836 SessEnd hit 97.701 gain -0.364 sent sess 60397 div 0 removed 60397
+cap 50836 Derived hit 97.636 gain -0.429 sent sess 60397 div 33228 removed 62105
+LOOK 3
+cap 516 Lru hit 59.573 gain +0.000 sent sess 0 div 0 removed 0
+cap 516 SessEnd hit 62.076 gain +2.503 sent sess 56734 div 0 removed 29131
+cap 516 Derived hit 69.838 gain +10.265 sent sess 56734 div 33221 removed 51068
+cap 50836 Lru hit 98.065 gain +0.000 sent sess 0 div 0 removed 0
+cap 50836 SessEnd hit 97.840 gain -0.225 sent sess 56734 div 0 removed 56734
+cap 50836 Derived hit 97.768 gain -0.297 sent sess 56734 div 33221 removed 58625
