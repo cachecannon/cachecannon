@@ -566,7 +566,9 @@ per-worker maximum of 65,535. A read error
 its first 16,384 requests ends the run after precheck, before any trace
 request is sent; a corrupt batch is found when the reader reaches its first
 row. One found later stops the replay at that row; the requests already read
-finish, the results print, and the run exits with the error.
+finish, the results print, and the run exits with the error. With
+`release = "session-sequential"` or `del_dead`, the pass over the whole trace
+at load finds such an error, and the run does not start.
 
 #### Session-sequential release
 
@@ -604,11 +606,11 @@ overlap; the run logs a warning when the footer says `session-sequential` and
   then run faster than they would against an engine, so fewer of them are
   live at once, and each holds its chunks for less of the run: the working
   set the store sees at once is smaller than against an engine, and a
-  bounded store scores better than it would. With `decode_tokens_per_sec`, a request's
-  decode is its `output_tokens` at that rate, in trace time, run from the end
-  of its load and divided by `speedup`, and the gap starts at the later of
-  the decode's end and the request's finish. Prefill compute is not modelled
-  either way.
+  bounded store scores better than it would. With `decode_tokens_per_sec`,
+  a request's decode is its `output_tokens` at that rate, in trace time, run
+  from the end of its load and divided by `speedup`, and the gap starts at
+  the later of the decode's end and the request's finish. Prefill compute is
+  not modelled either way.
 - **`max_sessions`.** At most this many sessions run at once. Sessions are
   admitted in trace order of their first request; one is over when its last
   request in the trace has finished, and the next waiting session's first

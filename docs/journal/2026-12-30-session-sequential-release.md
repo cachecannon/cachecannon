@@ -127,8 +127,9 @@ previous request of its session finished. `docs/reference.md`,
 `release = "timestamp"`, the default, takes none of the new paths: the gate is
 `None`, `session_over` returns at once, and the dispatcher's wait was moved
 into `dispatch_wait` unchanged apart from the `released` check, which only
-`wake_if_before` sets and only while a session-sequential wakeup is planned. For the test results, and the comparison with
-the base commit, see "Test runs" below.
+`wake_if_before` sets and only while a session-sequential wakeup is
+planned. For the test results, and the comparison with the base commit, see
+"Test runs" below.
 
 ## Tests
 
@@ -169,7 +170,7 @@ which adds one comment in `src/kvreplay.rs`.
 
 After the second review's fixes, same host and build: `cargo test --lib
 kvreplay` passed 23 of 23. `cargo test --test kv_replay -- --test-threads=1`
-passed 70 of 75 at a load average of 140-190; the five that failed all hit a
+passed 70 of 75 at a load average of 140-212; the five that failed all hit a
 wall-clock bound: `kv_replay_open_loop_follows_the_trace_clock` (711 ms
 between two lookups, against at most 689 ms), two runs of 42 s and 47 s
 against the 30 s bound (`..._requests_sharing_a_req_id_all_finish` and
@@ -280,6 +281,9 @@ build, three runs per arm at a one-minute load average of 28-30:
 | without the fix, `session-sequential` | 0.8, 3.3, 39.0 ms | 51.3, 45.9, 52.4 ms | 8, 12, 20 |
 | with the fix, `session-sequential` | 0.5, 0.6, 1.0 ms | 2.5, 3.4, 4.2 ms | 0, 0, 0 |
 | `timestamp`, without / with | 1.5, 2.2, 2.8 / 1.3, 0.9, 1.0 ms | 17.8, 10.5, 19.4 / 14.1, 10.5, 3.4 ms | |
+
+The "with the fix" arm was a build of the same check without the clearing of
+the flag at a sleep's start and end.
 
 `a_sooner_release_ends_the_dispatchers_sleep` (unit, `src/kvreplay.rs`)
 polls `dispatch_wait` on a timer that never ends and fails without the check
